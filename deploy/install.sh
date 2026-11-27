@@ -9,6 +9,14 @@ DST_DIR="/opt/shenzhou-mcp"
 RUN_USER="shenzhou"
 PORT="${MCP_PORT:-8765}"
 
+# pip 国内镜像（默认清华源；内网或无法直连 pypi.org 的环境必备）。
+# 需要换源时用环境变量覆盖，例如：
+#   PIP_INDEX_URL=https://mirrors.aliyun.com/pypi/simple PIP_TRUSTED_HOST=mirrors.aliyun.com \
+#   sudo bash deploy/install.sh
+PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
+PIP_TRUSTED_HOST="${PIP_TRUSTED_HOST:-pypi.tuna.tsinghua.edu.cn}"
+export PIP_INDEX_URL PIP_TRUSTED_HOST
+
 if [[ $EUID -ne 0 ]]; then
   echo "请用 root 执行（sudo bash deploy/install.sh）" >&2
   exit 1

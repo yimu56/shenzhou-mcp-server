@@ -36,6 +36,9 @@ jobs:
       - name: 删除存储单测
         run: python tests/test_delete_storage.py
 
+      - name: 写操作单测
+        run: python tests/test_write_actions.py
+
       - name: 任务历史单测
         run: python tests/test_task_history.py
 

@@ -28,8 +28,116 @@ HTTP 服务（streamable-http），企业版后台只需要填一个 URL + 一�
 | 坑 4 | `DELETE /api/v1/storage-manage/storages` 的 `storageIds` **必须放 JSON body**，放 query 报 `10102 获取请求参数错误` |
 | 存储 content 结构 | 源端文件存储只支持 CIFS（自动带 `protocolVersion`），NFS 仅目标端；对象存储 `content.type` 固定 `S3`，`agreement` 取 `http`/`https` |
 
-> 说明：抓包覆盖登录页 + 总览页 26 个请求，另有「添加存储」抓包 4 个请求（含试连与创建）；
-> 其余接口是从平台前端 bundle（49 个 chunk，共 1.5 MB）里提取并**逐个对真实平台验证**得到的，共 70 个 REST 路径。
+> 说明：接口从平台前端 bundle（Vite 构建，入口 `assets/index.*.js` + 42 个按需 chunk，共约 1.5 MB）里
+> 提取，并对真实平台逐个验证。共整理出 **98 个接口**（方法 × 路径，含 8 个文件下载/上传类接口），
+> 完整清单见下方「接口全景」。写操作请求体字段均来自前端组件源码，非猜写。
+
+### 接口全景（98 个接口）
+
+除 `/version` 外，所有路径都相对 baseURL `/api/v1`；GET 的 `params` 走查询串，
+POST/PUT/DELETE 的 `params`/`data` 走 JSON body。`●` = 已封装成 MCP 工具，`○` = 仅通过
+`sz_api_call` 透传（字段提示见「说明」列）。
+
+| 方法 | 路径 | 说明 | 封装 |
+| --- | --- | --- | --- |
+| GET | `/version` | 版本/构建号（无 code 包裹，直接返回 JSON） | ● |
+| GET | `/` | 首页 HTML，注入 `window.rsaPublicKey` | ●(内部) |
+| POST | `/users/login` | 登录，body `{username,password(RSA)}` | ●(内部) |
+| POST | `/users/logout` | 登出 | ●(内部) |
+| GET | `/users` | 当前登录用户信息 | ● |
+| GET | `/users/list` | 账号列表（分页） | ● |
+| GET | `/users/base-list` | 账号精简清单 | ● |
+| POST | `/users` | 新建账号 | ○ |
+| PUT | `/users/{id}` | 更新单个账号 | ○ |
+| DELETE | `/users/{id}` | 删除账号 | ○ |
+| GET | `/users/ad-import/groups` | AD 域组清单 | ● |
+| GET | `/users/ad-import/users` | AD 域用户清单 | ● |
+| GET | `/users/ad-import/group-users` | 指定组的用户（需 domain/group 参数） | ○ |
+| POST | `/users/ad-import/users` | 导入 AD 用户 | ○ |
+| POST | `/users/verify` | 校验用户/密码（登录页调用） | ○ |
+| GET | `/qrcode` | 登录二维码 | ○ |
+| POST | `/qrcode/verify` | 二维码扫码验证 | ○ |
+| GET | `/task-manager/tasks` | 任务列表（分页/过滤） | ● |
+| POST | `/task-manager/tasks` | 新建任务 | ○ |
+| PUT | `/task-manager/tasks` | 更新任务 | ○ |
+| DELETE | `/task-manager/tasks` | 删除任务 | ○ |
+| GET | `/task-manager/tasks/query-task-count` | 任务数量统计 | ● |
+| GET | `/task-manager/tasks/{id}/query-task-info` | 任务详情 | ● |
+| GET | `/task-manager/tasks/query-task-history` | 执行历史（四参必填，见坑 3） | ● |
+| POST | `/task-manager/tasks/action/run` | 立即运行，body `{taskIds:[...]}` | ● |
+| POST | `/task-manager/tasks/actionTask` | 批量任务动作（启动/停止/删除） | ○ |
+| POST | `/task-manager/tasks/bound-agent-offline` | 绑定 Agent 离线标记 | ○ |
+| POST | `/task-manager/batch-tasks` | 批量任务（跨任务操作） | ○ |
+| GET | `/task-manager/strategy` | 备份策略列表 | ● |
+| POST | `/task-manager/strategy` | 新建策略 | ○ |
+| PUT | `/task-manager/strategy/{strategyId}` | 更新策略 | ○ |
+| DELETE | `/task-manager/strategy` | 删除策略 | ○ |
+| GET | `/storage-manage/storages` | 存储列表（需 storageType+subtype） | ● |
+| POST | `/storage-manage/storages` | 新建存储 | ● |
+| DELETE | `/storage-manage/storages` | 删除存储，body `{storageIds:[...]}` | ● |
+| GET | `/storage-manage/storages/{storageId}` | 存储详情 | ● |
+| GET | `/storage-manage/storages/overview` | 存储总览 | ● |
+| GET | `/storage-manage/storages/base-list` | 存储精简清单（需 storageType） | ● |
+| GET | `/storage-manage/storages/local-dir-list` | 本地目录清单 | ● |
+| GET | `/storage-manage/storages/{deviceId}/list-directories` | 列 Agent 目录 | ● |
+| POST | `/storage-manage/storages/connection` | 测试存储连通性 | ● |
+| POST | `/storage-manage/storages/{id}/connection` | 按 ID 试连 | ○ |
+| POST | `/storage-manage/batch-storages` | 批量存储操作 | ○ |
+| GET | `/agent/agent-manager` | Agent 列表 | ● |
+| PUT | `/agent/agent-manager` | 更新/重命名 Agent，body `{agentId,newAgentName}` | ● |
+| DELETE | `/agent/agent-manager` | 删除 Agent，body `{agentIds:[...]}` | ● |
+| GET | `/agent/agent-manager/overview` | Agent 概览 | ● |
+| PUT | `/agent/agent-manager/assign` | 分配 Agent，body `{agentIds:[...]}` | ● |
+| POST | `/agent/agent-manager/upgrade` | 升级 Agent，body `{agentIds:[...]}` | ● |
+| GET | `/agent/config-manager` | Agent 全局配置 | ● |
+| PUT | `/agent/config-manager` | 更新 Agent 全局配置 | ○ |
+| GET | `/agent/installer-manager` | 安装包信息 | ● |
+| PUT | `/agent/installer-manager` | 更新安装包 | ○ |
+| DELETE | `/agent/installer-manager` | 删除安装包 | ○ |
+| GET | `/agent/installer-manager/download` | 下载安装包（文件） | ○ |
+| GET | `/agent/get-logs` | 下载 Agent 日志（文件，body `{agentId}`） | ○ |
+| GET | `/alarm-manager/alarm/overview` | 告警概览 | ● |
+| GET | `/alarm-manager/alarm/count` | 告警计数 | ● |
+| GET | `/alarm-manager/alarms` | 告警明细 | ● |
+| PUT | `/alarm-manager/alarms` | 标记已处理，body `{alarmIds:[...],view}` | ● |
+| DELETE | `/alarm-manager/alarms` | 删除告警（按时间范围） | ○ |
+| GET | `/alarm-manager/ignore` | 忽略规则 | ● |
+| POST | `/alarm-manager/ignore` | 新建忽略规则 | ○ |
+| GET | `/alarm-manager/ignore-object` | 可忽略对象 | ● |
+| GET | `/alarm-manager/same-alarms` | 同源告警 | ● |
+| GET | `/alarm-manager/notice` | 邮件通知配置 | ● |
+| POST | `/alarm-manager/notice` | 更新通知配置 | ○ |
+| GET | `/alarm-manager/email-server` | SMTP 配置 | ● |
+| POST | `/alarm-manager/email-server` | 更新 SMTP | ○ |
+| POST | `/alarm-manager/email-sample` | 发送测试邮件 | ● |
+| GET | `/compress-manager/strategy` | 压缩策略列表 | ● |
+| POST | `/compress-manager/strategy` | 新建压缩策略 | ○ |
+| PUT | `/compress-manager/strategy` | 更新压缩策略 | ○ |
+| DELETE | `/compress-manager/strategy` | 删除压缩策略 | ○ |
+| GET | `/compress-manager/images` | 压缩图片列表 | ○ |
+| DELETE | `/compress-manager/images` | 删除压缩图片 | ○ |
+| POST | `/compress-manager/images/upload` | 上传压缩图片（multipart） | ○ |
+| GET | `/compress-manager/images/download` | 下载压缩图片（文件） | ○ |
+| GET | `/compress-manager/images/preview` | 预览压缩图片 | ○ |
+| GET | `/tag-manager/strategy` | 标签策略列表 | ● |
+| POST | `/tag-manager/strategy` | 新建标签策略 | ○ |
+| PUT | `/tag-manager/strategy` | 更新标签策略 | ○ |
+| DELETE | `/tag-manager/strategy` | 删除标签策略 | ○ |
+| POST | `/tag-manager/strategy/auto-tag` | 自动打标签 | ○ |
+| GET | `/operation-logs` | 操作日志（pageSize 须 10 的倍数） | ● |
+| DELETE | `/operation-logs` | 删除日志，body `{ids:[...]}` | ● |
+| POST | `/operation-logs/export` | 导出日志（返回 blob 文件） | ○ |
+| GET | `/operation-logs/{id}` | 日志详情 | ● |
+| GET | `/settings/global-setting` | 全局设置 | ● |
+| GET | `/settings/platform-name` | 平台名称 | ● |
+| POST | `/settings/platform-name` | 修改平台名称，body `{platformName}` | ● |
+| GET | `/settings/platform-adders` | 平台地址清单 | ● |
+| GET | `/settings/ad-auth` | AD 域认证配置 | ● |
+| GET | `/settings/ad-auth/dns` | AD 域 DNS | ● |
+| POST | `/settings/ad-auth/dns` | 设置 AD 域 DNS | ○ |
+| POST | `/settings/ad-auth/join` | 加入 AD 域 | ○ |
+| POST | `/settings/ad-auth/leave` | 离开 AD 域 | ○ |
+| PUT | `/settings/ad-auth/account` | 更新 AD 账号 | ○ |
 
 ---
 
@@ -37,7 +145,7 @@ HTTP 服务（streamable-http），企业版后台只需要填一个 URL + 一�
 
 ```
 shenzhou-mcp/
-├── server.py              # MCP Server 主体：26 个工具 + 鉴权装配 + /healthz
+├── server.py              # MCP Server 主体：41 个工具 + 鉴权装配 + /healthz
 ├── app/client.py          # 深舟 API 客户端：RSA 登录、Cookie 会话、401 自动重登
 ├── app/auth.py            # 鉴权层：令牌载体识别、静态/员工令牌、身份缓存、401 诊断
 ├── app/credentials.py     # 加密凭据库：平台用户 → 下游账号（XOR + HMAC，原子写）
@@ -51,7 +159,7 @@ shenzhou-mcp/
 ├── .gitignore             # 忽略 .env / __pycache__ 等
 ├── ruff.toml              # 静态检查配置（只启用核心规则）
 ├── LICENSE                # MIT License（版权署名 yimu56）
-├── .github/workflows/ci.yml   # CI：语法检查 + ruff + 五个离线单测（3.12 / 3.13）
+├── .github/workflows/ci.yml   # CI：语法检查 + ruff + 十一个离线单测（3.12 / 3.13）
 ├── Dockerfile / docker-compose.yml
 ├── deploy/
 │   ├── install.sh         # 一键安装（建用户 + venv + systemd + 生成 token）
@@ -64,6 +172,7 @@ shenzhou-mcp/
     ├── test_client.py         # 客户端离线单测（假 Session，不联网）
     ├── test_create_storage.py # 新增存储离线单测（假 client）
     ├── test_delete_storage.py # 删除存储离线单测（假 client）
+    ├── test_write_actions.py  # 写操作离线单测（任务运行/告警处理/Agent 管理/日志删除等，假 client）
     ├── test_task_history.py   # 任务历史参数组合离线单测（假 client）
     └── test_auth.py           # 鉴权层离线单测（假 HTTP，不联网）
 ```
@@ -151,7 +260,7 @@ ufw allow 8765/tcp                                                      # Ubuntu
 
    > `Authorization` 的 scheme 大小写不敏感；若后台不方便设置该头，也可改用 `X-API-Key: <token>`。
 
-3. 保存后后台会拉取工具列表，正常应看到 **26 个工具**（都以 `sz_` 开头）。
+3. 保存后后台会拉取工具列表，正常应看到 **41 个工具**（都以 `sz_` 开头）。
 4. 若后台只支持 SSE，把 `.env` 里 `MCP_TRANSPORT=sse`，URL 改成 `http://<IP>:8765/sse` 后重启。
 
 > 企业版后台若强制要求 HTTPS，可在前面挂一层 Nginx 反代并加证书：
@@ -217,7 +326,7 @@ sudo bash deploy/uninstall.sh -y --purge-user     # 连系统用户一起删
 
 ---
 
-## 5. 工具清单（26 个）
+## 5. 工具清单（41 个）
 
 所有工具返回的都是一个 JSON 对象：`ok=true` 表示成功，`ok=false` 表示失败并一定带 `error`
 （可能还有 `code` / `paramsSent` / `stage`）。模型的系统提示词里也写明了这条约定，避免把
@@ -232,40 +341,58 @@ sudo bash deploy/uninstall.sh -y --purge-user     # 连系统用户一起删
 | `sz_task_count` | 任务数量统计（运行中/等待/失败/压缩前后容量） |
 | `sz_task_detail` | 按任务 ID 查详情 |
 | `sz_task_history` | 任务执行历史（按任务 ID 查，支持只看失败；参数组合见坑 3） |
+| `sz_run_task` | **立即运行任务**（手动触发，body `{taskIds:[...]}`） |
 | `sz_list_strategies` | 备份策略列表 |
 | `sz_list_storages` | 存储列表（source/destination × fileStore/localDir/objectStore） |
 | `sz_storage_overview` | 存储总览（绑定/在线状态计数） |
 | `sz_storage_options` | 已配置存储精简清单 + 本地目录清单（取 ID 用） |
+| `sz_storage_detail` | 按存储 ID 查完整配置详情 |
+| `sz_list_directories` | 列出 Agent 上某目录下的子目录（构造本地目录存储用） |
 | `sz_create_storage` | **新增存储**（CIFS/NFS/S3；密码与 secretKey 自动 RSA 加密，支持可选试连 + dry_run） |
 | `sz_delete_storage` | **删除存储**（按 ID 或名称；支持 dry_run 演练、绑定任务保护、force 强删） |
 | `sz_list_agents` | Agent 列表 |
 | `sz_agent_overview` | Agent 在线/离线数量 |
 | `sz_agent_config` | Agent 全局配置（日志上传/保留/配额/自动升级） |
 | `sz_agent_installer` | Agent 安装包版本信息 |
+| `sz_agent_assign` | **分配 Agent 给任务**（body `{agentIds:[...]}`） |
+| `sz_agent_upgrade` | **触发 Agent 在线升级**（body `{agentIds:[...]}`） |
+| `sz_agent_delete` | **删除 Agent**（body `{agentIds:[...]}`） |
+| `sz_agent_rename` | **重命名 Agent**（body `{agentId, newAgentName}`） |
 | `sz_alarm_summary` | 告警汇总（未处理总数 + 三级明细） |
 | `sz_list_alarms` | 告警明细列表（状态/等级/视图过滤） |
+| `sz_mark_alarms` | **标记告警已处理**（body `{alarmIds:[...], view}`） |
+| `sz_test_email` | **发送测试告警邮件**（验证 SMTP 配置） |
 | `sz_alarm_ignore_config` | 忽略规则 + 可忽略对象 + 同源告警 |
 | `sz_alarm_notify_config` | 邮件通知 + SMTP 配置（密码脱敏） |
 | `sz_policies` | 压缩策略 + 标签策略 |
 | `sz_operation_logs` | 操作审计日志（pageSize 自动对齐 10 的倍数） |
+| `sz_operation_log_detail` | 按 ID 查单条操作日志详情 |
+| `sz_delete_operation_logs` | **删除操作日志**（body `{ids:[...]}`） |
 | `sz_list_users` | 账号列表（本地 + AD 导入） |
-| `sz_global_settings` | 全局设置 + 平台名称 |
+| `sz_global_settings` | 全局设置 + 平台名称 + 平台地址 |
+| `sz_set_platform_name` | **修改平台名称**（body `{platformName}`） |
+| `sz_ad_auth` | AD 域认证配置 + DNS |
+| `sz_ad_groups` | AD 域组清单（导入 AD 用户用） |
+| `sz_ad_users` | AD 域用户清单（导入 AD 用户用） |
 | `sz_api_call` | **通用 REST 透传**：GET/POST/PUT/DELETE 任意 `/api/v1/**`，覆盖未封装的读写接口 |
 
 ### 写操作怎么用
 
-已封装两个写接口：`sz_create_storage`、`sz_delete_storage`（字段均来自抓包实测），其余写接口
-仍建议走 `sz_api_call`：
+已封装的写工具（字段均来自前端 bundle 实测）：`sz_create_storage`、`sz_delete_storage`、
+`sz_run_task`、`sz_mark_alarms`、`sz_test_email`、`sz_agent_assign`、`sz_agent_upgrade`、
+`sz_agent_delete`、`sz_agent_rename`、`sz_delete_operation_logs`、`sz_set_platform_name`。
+其余写接口（新建任务/策略/账号、AD 加域、压缩图片上传等）建议走 `sz_api_call`，路径与
+body 字段见第 1.2 节接口全景：
 
 ```json
-// 启动任务（路径来自前端 bundle，body 字段请先用 GET 任务详情确认）
-{"method":"POST","path":"/api/v1/task-manager/tasks/action/run","body":{"taskIds":["<task-uuid>"]}}
-
-// 标记告警已处理（前端 PUT，body 为 {alarmIds:[...], view:"fold"}）
-{"method":"PUT","path":"/api/v1/alarm-manager/alarms","body":{"alarmIds":["<alarm-uuid>"],"view":"fold"}}
-
-// 测试存储连通性
+// 测试存储连通性（按 ID，或对完整报文试连）
 {"method":"POST","path":"/api/v1/storage-manage/storages/connection","body":{"storageIds":["<id>"]}}
+
+// 批量任务动作（启动/停止/删除，具体字段以任务详情为准）
+{"method":"POST","path":"/api/v1/task-manager/tasks/actionTask","body":{...}}
+
+// 删除告警（按时间范围）
+{"method":"DELETE","path":"/api/v1/alarm-manager/alarms","body":{...}}
 ```
 
 **新增存储**用 `sz_create_storage`。抓包里 CIFS 的 `password` 与 S3 的 `secretKey` 是前端用
@@ -417,6 +544,9 @@ python tests/test_client.py
 # 删除存储的离线单测（假 client，不连平台、不会删任何东西）
 python tests/test_delete_storage.py
 
+# 写操作的离线单测（任务运行/告警处理/Agent 管理/日志删除/平台名/测试邮件，假 client）
+python tests/test_write_actions.py
+
 # 新增存储的离线单测（假 client，不连平台、不会创建任何东西）
 python tests/test_create_storage.py
 
@@ -442,9 +572,9 @@ python tests/test_audit.py
 python tests/test_isolation.py
 ```
 
-十个离线测试不依赖平台，共 98 项断言，本机（Python 3.14 + mcp 1.30.0）已全部通过；
+十一个离线测试不依赖平台，共 110 项断言，本机（Python 3.14 + mcp 1.30.0）已全部通过；
 `.github/workflows/ci.yml` 会在 Python 3.12 / 3.13 上跑语法检查、`ruff check .` 与同一组测试。
-冒烟测试需要能连到真实平台，会打印 26 个工具并真实调用 `sz_system_info` / `sz_dashboard` /
+冒烟测试需要能连到真实平台，会打印 41 个工具并真实调用 `sz_system_info` / `sz_dashboard` /
 任务 / 存储 / 告警 / 日志；改动 `client.py` 后建议在真机跑一次。
 
 ---

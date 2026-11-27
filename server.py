@@ -181,6 +181,23 @@ def _page_params(
     }
 
 
+def _write_denied() -> Optional[Dict[str, Any]]:
+    """只读模式（SZ_READ_ONLY=1）下拒绝写操作；否则返回 None 放行。"""
+    if READ_ONLY:
+        return {"ok": False, "error": "当前 MCP 已开启只读模式（SZ_READ_ONLY=1），禁止写操作"}
+    return None
+
+
+def _unique_ids(raw: Optional[List[Any]]) -> List[str]:
+    """把入参清洗成去重后的非空字符串 ID 列表。"""
+    out: List[str] = []
+    for item in raw or []:
+        val = str(item).strip()
+        if val and val not in out:
+            out.append(val)
+    return out
+
+
 # ====================================================================== 系统信息
 @mcp.tool()
 @_guard
@@ -338,6 +355,31 @@ def sz_task_history(
 def sz_list_strategies(page_number: int = 1, page_size: int = 20, keyword: str = "") -> Dict[str, Any]:
     """查询备份策略（保护策略）列表。"""
     return _ok(client.get_data("/api/v1/task-manager/strategy", _page_params(page_number, page_size, keyword)))
+
+
+@mcp.tool()
+@_guard
+def sz_run_task(task_ids: List[str]) -> Dict[str, Any]:
+    """立即运行（手动触发）指定的备份/采集任务。
+
+    对应平台任务列表里的「立即运行」按钮（POST /api/v1/task-manager/tasks/action/run，
+    body 为 {"taskIds":[...]}）。任务 ID 用 sz_list_tasks 获取。
+
+    参数：
+        task_ids: 任务 ID 列表，一次可触发多个
+    """
+    denied = _write_denied()
+    if denied:
+        return denied
+    ids = _unique_ids(task_ids)
+    if not ids:
+        return {"ok": False, "error": "task_ids 不能为空，请先用 sz_list_tasks 取任务 ID"}
+    resp = client.request(
+        "POST", "/api/v1/task-manager/tasks/action/run", body={"taskIds": ids}, raise_on_error=False
+    )
+    if resp.get("code") in (0, None):
+        return _ok(resp.get("data") if "data" in resp else None, message=resp.get("message"), taskIds=ids)
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message"), "taskIds": ids}
 
 
 # ====================================================================== 存储
@@ -880,6 +922,48 @@ def sz_delete_storage(
     )
 
 
+@mcp.tool()
+@_guard
+def sz_storage_detail(storage_id: str) -> Dict[str, Any]:
+    """按存储 ID 查询单个存储的完整配置详情。
+
+    对应 GET /api/v1/storage-manage/storages/{storageId}（含 content 里未脱敏的连接配置，
+    其中 CIFS 密码 / S3 secretKey 是 RSA 密文）。存储 ID 用 sz_list_storages 或
+    sz_storage_options 获取。
+    """
+    storage_id = (storage_id or "").strip()
+    if not storage_id:
+        return {"ok": False, "error": "storage_id 必填，请先用 sz_list_storages 取存储 ID"}
+    resp = client.request(
+        "GET", f"/api/v1/storage-manage/storages/{storage_id}", raise_on_error=False
+    )
+    if resp.get("code") == 0:
+        return _ok(resp.get("data"))
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message")}
+
+
+@mcp.tool()
+@_guard
+def sz_list_directories(device_id: str, dir_name: str = "/") -> Dict[str, Any]:
+    """列出指定 Agent（deviceID）上某个目录下的子目录，用于构造本地目录存储。
+
+    对应 GET /api/v1/storage-manage/storages/{deviceId}/list-directories，
+    参数 dirName 会 URL 编码后透传。deviceID 用 sz_list_agents 获取。
+    """
+    device_id = (device_id or "").strip()
+    if not device_id:
+        return {"ok": False, "error": "device_id 必填，请先用 sz_list_agents 取 Agent 的 deviceID"}
+    resp = client.request(
+        "GET",
+        f"/api/v1/storage-manage/storages/{device_id}/list-directories",
+        params={"dirName": (dir_name or "/")},
+        raise_on_error=False,
+    )
+    if resp.get("code") == 0:
+        return _ok(resp.get("data"))
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message")}
+
+
 # ====================================================================== Agent
 @mcp.tool()
 @_guard
@@ -907,6 +991,110 @@ def sz_agent_config() -> Dict[str, Any]:
 def sz_agent_installer() -> Dict[str, Any]:
     """Agent 安装包信息（版本、安装包名称、说明）。"""
     return _ok(client.get_data("/api/v1/agent/installer-manager"))
+
+
+@mcp.tool()
+@_guard
+def sz_agent_assign(device_ids: List[str]) -> Dict[str, Any]:
+    """把选中的 Agent 分配给备份/采集任务。
+
+    对应 PUT /api/v1/agent/agent-manager/assign，body 为 {"agentIds":[...]}（deviceID 列表）。
+    deviceID 用 sz_list_agents 获取。
+
+    参数：
+        device_ids: 要分配的 Agent 的 deviceID 列表
+    """
+    denied = _write_denied()
+    if denied:
+        return denied
+    ids = _unique_ids(device_ids)
+    if not ids:
+        return {"ok": False, "error": "device_ids 不能为空，请先用 sz_list_agents 取 Agent 的 deviceID"}
+    resp = client.request(
+        "PUT", "/api/v1/agent/agent-manager/assign", body={"agentIds": ids}, raise_on_error=False
+    )
+    if resp.get("code") in (0, None):
+        return _ok(resp.get("data") if "data" in resp else None, message=resp.get("message"), agentIds=ids)
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message"), "agentIds": ids}
+
+
+@mcp.tool()
+@_guard
+def sz_agent_upgrade(device_ids: List[str]) -> Dict[str, Any]:
+    """触发选中 Agent 的在线升级。
+
+    对应 POST /api/v1/agent/agent-manager/upgrade，body 为 {"agentIds":[...]}（deviceID 列表）。
+    升级目标版本由平台当前安装包决定（见 sz_agent_installer）。
+
+    参数：
+        device_ids: 要升级的 Agent 的 deviceID 列表
+    """
+    denied = _write_denied()
+    if denied:
+        return denied
+    ids = _unique_ids(device_ids)
+    if not ids:
+        return {"ok": False, "error": "device_ids 不能为空，请先用 sz_list_agents 取 Agent 的 deviceID"}
+    resp = client.request(
+        "POST", "/api/v1/agent/agent-manager/upgrade", body={"agentIds": ids}, raise_on_error=False
+    )
+    if resp.get("code") in (0, None):
+        return _ok(resp.get("data") if "data" in resp else None, message=resp.get("message"), agentIds=ids)
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message"), "agentIds": ids}
+
+
+@mcp.tool()
+@_guard
+def sz_agent_delete(device_ids: List[str]) -> Dict[str, Any]:
+    """删除选中的 Agent 记录（不可恢复）。
+
+    对应 DELETE /api/v1/agent/agent-manager，body 为 {"agentIds":[...]}（deviceID 列表）。
+    删除前建议先用 sz_list_agents 确认目标。
+
+    参数：
+        device_ids: 要删除的 Agent 的 deviceID 列表
+    """
+    denied = _write_denied()
+    if denied:
+        return denied
+    ids = _unique_ids(device_ids)
+    if not ids:
+        return {"ok": False, "error": "device_ids 不能为空，请先用 sz_list_agents 取 Agent 的 deviceID"}
+    resp = client.request(
+        "DELETE", "/api/v1/agent/agent-manager", body={"agentIds": ids}, raise_on_error=False
+    )
+    if resp.get("code") in (0, None):
+        return _ok(resp.get("data") if "data" in resp else None, message=resp.get("message"), agentIds=ids)
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message"), "agentIds": ids}
+
+
+@mcp.tool()
+@_guard
+def sz_agent_rename(device_id: str, new_name: str) -> Dict[str, Any]:
+    """重命名指定 Agent。
+
+    对应 PUT /api/v1/agent/agent-manager，body 为 {"agentId": <deviceID>, "newAgentName": <新名>}。
+
+    参数：
+        device_id: 目标 Agent 的 deviceID
+        new_name: 新的 Agent 名称
+    """
+    denied = _write_denied()
+    if denied:
+        return denied
+    device_id = (device_id or "").strip()
+    new_name = (new_name or "").strip()
+    if not device_id or not new_name:
+        return {"ok": False, "error": "device_id 与 new_name 都必填"}
+    resp = client.request(
+        "PUT",
+        "/api/v1/agent/agent-manager",
+        body={"agentId": device_id, "newAgentName": new_name},
+        raise_on_error=False,
+    )
+    if resp.get("code") in (0, None):
+        return _ok(resp.get("data") if "data" in resp else None, message=resp.get("message"))
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message")}
 
 
 # ====================================================================== 告警
@@ -981,6 +1169,56 @@ def sz_alarm_notify_config() -> Dict[str, Any]:
     return _ok({"notice": notice, "emailServer": server})
 
 
+@mcp.tool()
+@_guard
+def sz_mark_alarms(alarm_ids: List[str], view: str = "fold") -> Dict[str, Any]:
+    """标记告警为已处理（或从已处理恢复为未处理）。
+
+    对应 PUT /api/v1/alarm-manager/alarms，body 为 {"alarmIds":[...], "view":"fold"}。
+    view 取值与 sz_list_alarms 一致：fold（聚合视图）/ unfold（展开视图）。
+    告警 ID 用 sz_list_alarms 获取。
+
+    参数：
+        alarm_ids: 告警 ID 列表
+        view: fold / unfold，默认 fold
+    """
+    denied = _write_denied()
+    if denied:
+        return denied
+    ids = _unique_ids(alarm_ids)
+    if not ids:
+        return {"ok": False, "error": "alarm_ids 不能为空，请先用 sz_list_alarms 取告警 ID"}
+    view = (view or "fold").strip() or "fold"
+    resp = client.request(
+        "PUT",
+        "/api/v1/alarm-manager/alarms",
+        body={"alarmIds": ids, "view": view},
+        raise_on_error=False,
+    )
+    if resp.get("code") in (0, None):
+        return _ok(resp.get("data") if "data" in resp else None, message=resp.get("message"), alarmIds=ids)
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message"), "alarmIds": ids}
+
+
+@mcp.tool()
+@_guard
+def sz_test_email(content: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """发送一封测试告警邮件，验证 SMTP 配置是否生效。
+
+    对应 POST /api/v1/alarm-manager/email-sample。收件人取自已配置的告警邮件通知，
+    一般无需传参；如需覆盖收件人等字段，用 content 透传平台结构。
+    """
+    denied = _write_denied()
+    if denied:
+        return denied
+    resp = client.request(
+        "POST", "/api/v1/alarm-manager/email-sample", body=content or {}, raise_on_error=False
+    )
+    if resp.get("code") in (0, None):
+        return _ok(resp.get("data") if "data" in resp else None, message=resp.get("message"))
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message")}
+
+
 # ====================================================================== 策略/日志/账号
 @mcp.tool()
 @_guard
@@ -1029,6 +1267,47 @@ def sz_operation_logs(
 
 @mcp.tool()
 @_guard
+def sz_operation_log_detail(log_id: str) -> Dict[str, Any]:
+    """按 ID 查询单条操作审计日志的详情。
+
+    对应 GET /api/v1/operation-logs/{id}。日志 ID 用 sz_operation_logs 获取。
+    """
+    log_id = (log_id or "").strip()
+    if not log_id:
+        return {"ok": False, "error": "log_id 必填，请先用 sz_operation_logs 取日志 ID"}
+    resp = client.request("GET", f"/api/v1/operation-logs/{log_id}", raise_on_error=False)
+    if resp.get("code") == 0:
+        return _ok(resp.get("data"))
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message")}
+
+
+@mcp.tool()
+@_guard
+def sz_delete_operation_logs(log_ids: List[str]) -> Dict[str, Any]:
+    """删除指定的操作审计日志（不可恢复）。
+
+    对应 DELETE /api/v1/operation-logs，body 为 {"ids":[...]}（日志 ID 列表）。
+    删除前建议先用 sz_operation_logs 确认目标。
+
+    参数：
+        log_ids: 要删除的日志 ID 列表
+    """
+    denied = _write_denied()
+    if denied:
+        return denied
+    ids = _unique_ids(log_ids)
+    if not ids:
+        return {"ok": False, "error": "log_ids 不能为空，请先用 sz_operation_logs 取日志 ID"}
+    resp = client.request(
+        "DELETE", "/api/v1/operation-logs", body={"ids": ids}, raise_on_error=False
+    )
+    if resp.get("code") in (0, None):
+        return _ok(resp.get("data") if "data" in resp else None, message=resp.get("message"), ids=ids)
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message"), "ids": ids}
+
+
+@mcp.tool()
+@_guard
 def sz_list_users(page_number: int = 1, page_size: int = 20, keyword: str = "") -> Dict[str, Any]:
     """查询平台账号列表（本地账号 + AD 导入账号）。"""
     base = client.request("GET", "/api/v1/users/base-list", raise_on_error=False)
@@ -1046,10 +1325,93 @@ def sz_list_users(page_number: int = 1, page_size: int = 20, keyword: str = "") 
 @mcp.tool()
 @_guard
 def sz_global_settings() -> Dict[str, Any]:
-    """全局设置：CIFS v1 开关、单 Agent 最大源端数、单源端最大目录数、平台名称。"""
+    """全局设置：CIFS v1 开关、单 Agent 最大源端数、单源端最大目录数、平台名称与平台地址。"""
     settings = client.get_data("/api/v1/settings/global-setting")
     name = client.get_data("/api/v1/settings/platform-name")
-    return _ok({"globalSetting": settings, "platformName": name})
+    adders = client.request("GET", "/api/v1/settings/platform-adders", raise_on_error=False)
+    return _ok(
+        {
+            "globalSetting": settings,
+            "platformName": name,
+            "platformAdders": adders.get("data") if adders.get("code") == 0 else adders,
+        }
+    )
+
+
+@mcp.tool()
+@_guard
+def sz_set_platform_name(name: str) -> Dict[str, Any]:
+    """修改平台显示名称。
+
+    对应 POST /api/v1/settings/platform-name，body 为 {"platformName": <名称>}。
+    修改后登录页与页面标题会随之变化。
+    """
+    denied = _write_denied()
+    if denied:
+        return denied
+    name = (name or "").strip()
+    if not name:
+        return {"ok": False, "error": "name 不能为空"}
+    resp = client.request(
+        "POST", "/api/v1/settings/platform-name", body={"platformName": name}, raise_on_error=False
+    )
+    if resp.get("code") in (0, None):
+        return _ok(resp.get("data") if "data" in resp else None, message=resp.get("message"))
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message")}
+
+
+@mcp.tool()
+@_guard
+def sz_ad_auth() -> Dict[str, Any]:
+    """查询 AD/LDAP 域认证配置：是否已加域、域信息、DNS 等。
+
+    对应 GET /api/v1/settings/ad-auth 与 /api/v1/settings/ad-auth/dns。
+    未加域时返回当前状态，不会报错。
+    """
+    auth = client.request("GET", "/api/v1/settings/ad-auth", raise_on_error=False)
+    dns = client.request("GET", "/api/v1/settings/ad-auth/dns", raise_on_error=False)
+    return _ok(
+        {
+            "adAuth": auth.get("data") if auth.get("code") == 0 else auth,
+            "dns": dns.get("data") if dns.get("code") == 0 else dns,
+        }
+    )
+
+
+@mcp.tool()
+@_guard
+def sz_ad_groups(domain: str = "", keyword: str = "") -> Dict[str, Any]:
+    """查询 AD 域里的组清单（用于导入 AD 用户时选取）。
+
+    对应 GET /api/v1/users/ad-import/groups。未加域或域不可达时返回 code=10147（域连接异常）。
+    """
+    params: Dict[str, Any] = {}
+    if domain:
+        params["domain"] = domain
+    if keyword:
+        params["keyword"] = keyword
+    resp = client.request("GET", "/api/v1/users/ad-import/groups", params=params or None, raise_on_error=False)
+    if resp.get("code") == 0:
+        return _ok(resp.get("data"))
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message")}
+
+
+@mcp.tool()
+@_guard
+def sz_ad_users(domain: str = "", keyword: str = "") -> Dict[str, Any]:
+    """查询 AD 域里的用户清单（用于导入 AD 用户时选取）。
+
+    对应 GET /api/v1/users/ad-import/users。未加域或域不可达时返回 code=10147（域连接异常）。
+    """
+    params: Dict[str, Any] = {}
+    if domain:
+        params["domain"] = domain
+    if keyword:
+        params["keyword"] = keyword
+    resp = client.request("GET", "/api/v1/users/ad-import/users", params=params or None, raise_on_error=False)
+    if resp.get("code") == 0:
+        return _ok(resp.get("data"))
+    return {"ok": False, "code": resp.get("code"), "error": resp.get("message")}
 
 
 # ====================================================================== 通用透传
