@@ -16,7 +16,10 @@ COPY server.py ./
 
 # 不以 root 运行：失败时也无法改动容器内系统文件
 RUN useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin shenzhou \
+    && mkdir -p /opt/shenzhou-mcp/data \
     && chown -R shenzhou:shenzhou /opt/shenzhou-mcp
+# 凭据库与主密钥落在这里，运行时可挂载卷持久化
+VOLUME ["/opt/shenzhou-mcp/data"]
 USER shenzhou
 
 EXPOSE 8765

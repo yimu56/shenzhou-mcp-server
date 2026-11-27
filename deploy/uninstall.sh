@@ -96,6 +96,15 @@ if [[ $DO_BACKUP -eq 1 && -f "$DST_DIR/.env" ]]; then
   cp -p "$DST_DIR/.env" "$BAK"
   chmod 600 "$BAK"
   echo "==> 已备份配置到 $BAK"
+
+  # 凭据库（员工 → 下游账号映射）与主密钥必须一并备份，否则需要全部重新绑定
+  for item in credentials.json credentials.key; do
+    if [[ -f "$DST_DIR/data/$item" ]]; then
+      cp -p "$DST_DIR/data/$item" "$BAK_DIR/shenzhou-mcp.$item.bak.$TS"
+      chmod 600 "$BAK_DIR/shenzhou-mcp.$item.bak.$TS"
+      echo "    已备份 $item 到 $BAK_DIR/shenzhou-mcp.$item.bak.$TS"
+    fi
+  done
 fi
 
 # ---------------------------------------------------------------- 停 systemd

@@ -14,6 +14,9 @@ env/
 .mypy_cache/
 .ruff_cache/
 
+# 凭据库（加密后的下游密码与主密钥），绝不能提交
+data/
+
 # 日志与编辑器/系统文件
 *.log
 .DS_Store

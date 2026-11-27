@@ -8,6 +8,9 @@ services:
       - .env
     ports:
       - "8765:8765"
+    # 凭据库（员工 → 下游账号映射）持久化，重建容器不丢映射
+    volumes:
+      - shenzhou-data:/opt/shenzhou-mcp/data
     # 容器内已用非 root（uid 10001）运行，这里再去掉全部 capability
     security_opt:
       - no-new-privileges:true
@@ -20,3 +23,6 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+volumes:
+  shenzhou-data:

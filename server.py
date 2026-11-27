@@ -17,17 +17,31 @@ import logging
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from mcp.server.fastmcp import FastMCP
 
 try:  # 兼容直接运行与包内导入
-    from .client import ShenZhouClient, ShenZhouError
+    from .client import ShenZhouError
     from .auth import AuthConfig, AuthMiddleware, current_identity, install_access_log_redaction
+    from .audit import audit_tool_call
+    from .credentials import CredentialStore
+    from .ownership import OwnershipError, require_visible, validate_create_scope, own_scope_payload
+    from .pool import BoundClient
 except ImportError:  # pragma: no cover - 支持 python server.py 直接运行
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "app"))
-    from client import ShenZhouClient, ShenZhouError  # type: ignore
+    from client import ShenZhouError  # type: ignore
     from auth import AuthConfig, AuthMiddleware, current_identity, install_access_log_redaction  # type: ignore
+    from audit import audit_tool_call  # type: ignore
+    from credentials import CredentialStore  # type: ignore
+    from ownership import (  # type: ignore
+        OwnershipError,
+        require_visible,
+        validate_create_scope,
+        own_scope_payload,
+    )
+    from pool import BoundClient  # type: ignore
 
 # 支持 .env 文件（与 systemd EnvironmentFile 二选一即可）
 try:
@@ -63,7 +77,9 @@ mcp = FastMCP(
     ),
 )
 
-client = ShenZhouClient()
+credential_store = CredentialStore()
+# 模块级 client 换成按身份解析的代理：25 个工具里的调用点与签名都不需要改
+client = BoundClient(store=credential_store)
 
 
 def _ok(data: Any, **extra: Any) -> Dict[str, Any]:
@@ -72,23 +88,79 @@ def _ok(data: Any, **extra: Any) -> Dict[str, Any]:
     return out
 
 
-def _guard(fn):
-    """统一把平台异常转成结构化错误，避免 MCP 调用直接抛栈。
+def _downstream_account() -> Tuple[str, str]:
+    """当前身份映射到的下游账号，审计用；无法确定时不抛异常。"""
+    describe = getattr(client, "describe", None)
+    if callable(describe):
+        try:
+            return describe()
+        except Exception:  # pragma: no cover - 审计不该影响主流程
+            return "", ""
+    return getattr(client, "username", "") or "", ""
 
-    返回体统一为 {"ok": bool, ...}：ok=false 即失败。这里不抛异常是为了让模型
-    拿到平台原始报错（code / paramsSent），但调用方（含模型）必须按 ok 判断成败。
+
+def _platform_user() -> Optional[Dict[str, Any]]:
+    """员工身份下取下游账号信息，用于归属校验。
+
+    静态令牌（运维/灰度）与未开启鉴权时返回 None：这类调用保持改造前的行为，
+    归属校验只对员工身份生效，避免把运维操作也拦掉。
     """
+    identity = current_identity()
+    if identity is None or identity.source != "employee":
+        return None
+    try:
+        return client.current_user() or {}
+    except ShenZhouError as exc:
+        log.warning("归属校验无法获取当前账号，交由下游判定: %s", exc)
+        return None
+
+
+def _guard(fn):
+    """统一把平台异常转成结构化错误，并在每次调用后写一行审计。"""
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
+        started = time.perf_counter()
+        identity = current_identity()
+        downstream, binding_error = _downstream_account()
         try:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
         except ShenZhouError as exc:
             log.warning("%s 调用失败: %s", fn.__name__, exc)
-            return exc.to_dict()
+            payload = exc.to_dict()
+            audit_tool_call(
+                fn.__name__,
+                identity,
+                downstream=downstream,
+                downstream_error=binding_error,
+                ok=False,
+                error=payload.get("error"),
+                started=started,
+            )
+            return payload
         except Exception as exc:  # pragma: no cover
             log.exception("%s 未预期异常", fn.__name__)
+            audit_tool_call(
+                fn.__name__,
+                identity,
+                downstream=downstream,
+                downstream_error=binding_error,
+                ok=False,
+                error=f"{type(exc).__name__}: {exc}",
+                started=started,
+            )
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        ok = bool(result.get("ok")) if isinstance(result, dict) else True
+        audit_tool_call(
+            fn.__name__,
+            identity,
+            downstream=downstream,
+            downstream_error=binding_error,
+            ok=ok,
+            error="" if ok else (result.get("error") if isinstance(result, dict) else ""),
+            started=started,
+        )
+        return result
 
     return wrapper
 
@@ -152,7 +224,9 @@ def sz_whoami() -> Dict[str, Any]:
             "authenticated": False,
             "error": "当前请求没有解析到身份（服务未开启鉴权，或 MCP 请求上下文不可用）",
         }
-    return _ok({**identity.to_public(), "authenticated": True})
+    binding = client.binding() if hasattr(client, "binding") else {"bound": False, "reason": "unsupported"}
+    data = {**identity.to_public(), "authenticated": True, "binding": binding}
+    return _ok(data)
 
 
 @mcp.tool()
@@ -587,14 +661,30 @@ def sz_create_storage(
             },
         }
 
+    effective_scope = (user_scope or "all").strip()
+    effective_ids = [str(u) for u in (user_ids or [])]
+    scope_note: Optional[str] = None
+    owner = _platform_user()
+    if owner is not None:
+        problem = validate_create_scope(effective_scope, effective_ids, owner)
+        if problem and problem.get("reason") == "scope-shared":
+            narrowed = own_scope_payload(owner)
+            effective_scope = narrowed["userScope"]
+            effective_ids = narrowed["userIds"]
+            scope_note = (
+                "普通账号新建存储已自动限定为仅本人（userScope=specified）；如需共享请由管理员创建"
+            )
+        elif problem:
+            return problem
+
     payload: Dict[str, Any] = {
         "storageId": "",
         "name": name,
         "remarks": (remarks or "").strip(),
         "storageType": storage_type,
         "subtype": subtype,
-        "userScope": (user_scope or "all").strip(),
-        "userIds": [str(u) for u in (user_ids or [])],
+        "userScope": effective_scope,
+        "userIds": effective_ids,
         "content": body_content,
     }
     echo = {k: v for k, v in payload.items() if k != "content"}
@@ -602,7 +692,10 @@ def sz_create_storage(
 
     # ---- 2. 演练
     if dry_run:
-        return _ok({"dryRun": True, "wouldCreate": echo, "testConnection": test_connection}, total=0)
+        extras: Dict[str, Any] = {}
+        if scope_note:
+            extras["scopeNote"] = scope_note
+        return _ok({"dryRun": True, "wouldCreate": echo, "testConnection": test_connection}, total=0, **extras)
 
     # ---- 3. 可选：先试连。该接口在“创建前”只接受平台自己的报文形态，
     #         参数校验类失败（10101/10102）不代表存储不可用，跳过试连继续创建。
@@ -652,8 +745,10 @@ def sz_create_storage(
 
     log.info("已创建存储 %s (%s/%s)", name, storage_type, subtype)
     result: Dict[str, Any] = {"created": echo, "matched": matched}
-    # 试连被参数校验拒绝时在顶层给出提示，避免被忽略
+    # 试连被参数校验拒绝、或范围被自动收窄时在顶层给出提示，避免被忽略
     extras = {"connectionWarning": connection_warning} if connection_warning else {}
+    if scope_note:
+        extras["scopeNote"] = scope_note
     return _ok(result, total=1, **extras)
 
 
@@ -739,6 +834,14 @@ def sz_delete_storage(
         return {"ok": False, "error": "必须提供 storage_ids 或 name 之一"}
 
     briefs = [_storage_brief(c) for c in candidates]
+
+    # ---- 1.5 归属校验：下游不拦越权，必须在代理层拦
+    owner = _platform_user()
+    if owner is not None:
+        try:
+            require_visible(candidates, owner, action="删除")
+        except OwnershipError as exc:
+            return exc.to_dict()
 
     # ---- 2. 绑定任务保护
     bound = [b for b in briefs if b.get("taskBound") == 1]
@@ -977,6 +1080,20 @@ def sz_api_call(
         return {"ok": False, "error": "path 必须以 /api/v1 或 /version 开头"}
     if READ_ONLY and method != "GET":
         return {"ok": False, "error": "当前 MCP 已开启只读模式（SZ_READ_ONLY=1），禁止非 GET 请求"}
+
+    # 存储删除是这个透传口里唯一能确认归属的写操作，先校验再放行
+    if method == "DELETE" and path.rstrip("/") == _STORAGE_LIST_PATH:
+        ids = [str(item) for item in ((body or {}).get("storageIds") or [])]
+        owner = _platform_user()
+        if owner is not None and ids:
+            pool, _errors = _iter_storages()
+            by_id = {str(item.get("storageId")): item for item in pool}
+            targets = [by_id[i] for i in ids if i in by_id]
+            try:
+                require_visible(targets, owner, action="删除")
+            except OwnershipError as exc:
+                return exc.to_dict()
+
     resp = client.request(method, path, params=params, body=body, raise_on_error=False)
     if resp.get("code") in (0, None):
         return _ok(resp.get("data") if "data" in resp else resp, message=resp.get("message"))
@@ -994,6 +1111,13 @@ def build_http_app():
         app = mcp.streamable_http_app()
 
     install_access_log_redaction()
+    log.info(
+        "凭据库: %s（%s），客户端池上限=%s，归属校验=%s",
+        credential_store.path,
+        "已存在" if os.path.exists(credential_store.path) else "尚未创建",
+        client.pool.max_size if hasattr(client, "pool") else "-",
+        os.getenv("SZ_OWNERSHIP_MODE", "scope"),
+    )
     config = AuthConfig.from_env()
     if config.enabled:
         app = AuthMiddleware(app, config)

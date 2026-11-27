@@ -41,3 +41,18 @@ jobs:
 
       - name: 鉴权层单测
         run: python tests/test_auth.py
+
+      - name: 凭据库单测
+        run: python tests/test_credentials.py
+
+      - name: 客户端池单测
+        run: python tests/test_pool.py
+
+      - name: 归属校验单测
+        run: python tests/test_ownership.py
+
+      - name: 审计日志单测
+        run: python tests/test_audit.py
+
+      - name: 多身份隔离验收
+        run: python tests/test_isolation.py

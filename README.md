@@ -40,6 +40,12 @@ shenzhou-mcp/
 ├── server.py              # MCP Server 主体：26 个工具 + 鉴权装配 + /healthz
 ├── app/client.py          # 深舟 API 客户端：RSA 登录、Cookie 会话、401 自动重登
 ├── app/auth.py            # 鉴权层：令牌载体识别、静态/员工令牌、身份缓存、401 诊断
+├── app/credentials.py     # 加密凭据库：平台用户 → 下游账号（XOR + HMAC，原子写）
+├── app/pool.py            # 按身份池化下游客户端 + 模块级 client 代理
+├── app/ownership.py       # 归属校验：userScope/userInfos，越权拒绝并列出可用项
+├── app/audit.py           # 审计日志：一次工具调用一行
+├── app/credctl.py         # 凭据库管理 CLI（add/list/enable/disable/remove/import/menu）
+├── data/                  # 凭据库与主密钥（700，运行时生成，已在 .gitignore）
 ├── requirements.txt       # 已锁定实测版本（mcp 精确锁 1.30.0）
 ├── .env.example           # 配置模板（只有占位值，复制为 .env 后填写）
 ├── .gitignore             # 忽略 .env / __pycache__ 等
@@ -306,7 +312,96 @@ sudo bash deploy/uninstall.sh -y --purge-user     # 连系统用户一起删
 
 ---
 
-## 6. 验证
+## 6. 多用户隔离（身份 → 凭据 → 归属）
+
+### 6.1 分层职责
+
+| 层 | 文件 | 职责 | 不做什么 |
+| --- | --- | --- | --- |
+| 认证 | `app/auth.py` | 识别令牌载体、校验员工令牌、逐请求给出身份 | 不查业务数据 |
+| 凭据 | `app/credentials.py`、`app/pool.py` | 身份 → 下游账号，按身份池化客户端 | 不做权限判断 |
+| 归属 | `app/ownership.py` | 读/写前确认资源属于当前账号 | 不改平台数据 |
+| 审计 | `app/audit.py` | 一次工具调用一行 | 不记录明文令牌 |
+
+### 6.2 绑定员工与下游账号
+
+匹配键顺序固定：`alias_id → username → email → sub`，大小写不敏感，命中即用。命令在部署目录执行：
+
+```bash
+cd /opt/shenzhou-mcp
+sudo -u shenzhou .venv/bin/python -m app.credctl add --user 'yimu56' --sz-user test
+sudo -u shenzhou .venv/bin/python -m app.credctl list
+sudo -u shenzhou .venv/bin/python -m app.credctl disable --user yimu56
+sudo -u shenzhou .venv/bin/python -m app.credctl remove --user yimu56
+sudo -u shenzhou .venv/bin/python -m app.credctl import --csv users.csv   # platform_user,sz_username,password[,base_url,note]
+sudo -u shenzhou .venv/bin/python -m app.credctl                          # 交互式菜单
+```
+
+- 密码默认交互输入（不回显、不进 shell 历史）；脚本场景用 `--password-stdin`。
+- 保存前默认真实登录一次下游验证，失败不落库；`--force` 可强制保存。
+- 未绑定用户调用任何工具会返回 `reason=credential-not-bound`，`hint` 里是可直接执行的 `credctl add` 命令。
+- 凭据库每次调用重读文件，改映射不需要重启服务。
+
+### 6.3 落盘与加密
+
+- `data/credentials.json`（600）：每条记录独立 16 字节随机 nonce，密文为 HMAC-SHA256 派生密钥流 XOR，
+  再追加 16 字节截断 HMAC；AAD 绑定「平台用户 + 下游用户名」，抄错行会校验失败而不是静默串号。
+- 主密钥在 `data/credentials.key`（600）或环境变量 `SZ_CRED_KEY`（hex/base64）。
+- 写入先写临时文件再 `os.replace`，并发写不会写坏；root 执行 CLI 后会把文件属主纠正为数据目录属主。
+- 备份/迁移必须同时带上 `credentials.json` 与 `credentials.key`，缺一个就要全部重新绑定。
+
+### 6.4 客户端池
+
+池键为 `下游地址|下游账号`，不同身份绝不共用实例；上限 `SZ_CRED_POOL_SIZE`（默认 32，LRU）。
+静态令牌（运维、灰度）继续使用 `.env` 里那套凭据，行为与改造前一致。
+
+### 6.5 归属校验
+
+- `userScope=all` 或缺省 → 共享，任何账号可见；
+- `userScope=specified` → 要求当前 `userId` / `username` 出现在 `userInfos` 里。
+- 员工身份下：删除存储前校验归属，越权直接拒绝并列出可用项；新建存储未限定范围时自动收窄为「仅本人」，
+  结果里给 `scopeNote`；普通账号（role≠1）不能创建 `all` 范围的存储。
+- `sz_api_call` 的存储删除同样先校验。
+- `SZ_OWNERSHIP_MODE=off` 可整体关闭（仅用于回滚）。
+- 任务归属字段在空库上无法验证（当前任务数为 0），暂只校验存储，拿到真实任务后按同一套逻辑补。
+
+### 6.6 审计
+
+每次工具调用一行，含平台用户、身份来源、下游账号、耗时、来源 IP；失败追加 `error=`，未绑定追加 `binding=`：
+
+```text
+AUDIT tool=sz_operation_logs user=yimu56 source=employee downstream=test ok=true ms=42 ip=10.0.0.9
+AUDIT tool=sz_dashboard user=nobody source=employee downstream=- ok=false ms=1 ip=10.0.0.9 error='平台用户 nobody 未绑定深舟下游账号' binding=credential-not-bound
+```
+
+### 6.7 迁移五步（灰度）
+
+1. 部署新版，旧连接器与静态令牌保持不动；确认 `/healthz`、`sz_system_info`、`sz_whoami` 与改造前一致。
+2. 企业版后台新建「自建应用免授权」连接器，可见范围先限 2–3 个测试账号；MCP 侧用 `credctl add` 把这些人绑到各自下游账号。
+3. 双账号验收：两人分别调用 `sz_whoami` 与 `sz_operation_logs`，数据与审计 `user=` 必须不同；
+   用 A 的身份传 B 的资源 ID 应被拒绝并列出 A 可用项。
+4. 逐步扩大可见范围，观察审计行与 401 诊断（`reason=tenant-mismatch` / `introspect-inactive` 等）。
+5. 全量后 `.env` 设 `ALLOW_STATIC_TOKEN=0` 并重启，旧连接器下架；回滚只需改回 `1`。
+
+### 6.8 存量数据
+
+- 改造前由 admin 服务账号写入、`userScope=all` 的资源（如现有 EDS 存储）继续全员可见，不做归属改写。
+- 需要「只看自己的」时，由管理员在平台把该资源改为指定用户，或新资源统一走「自动收窄为本人」。
+- 平台操作日志本身按账号过滤，历史记录不会迁移归属；审计日志是新增的本地记录，从升级当天开始。
+
+### 6.9 回滚
+
+| 需求 | 操作 | 是否重启 |
+| --- | --- | --- |
+| 只退回静态令牌 | `ALLOW_STATIC_TOKEN=1` | 是 |
+| 只关掉归属校验 | `SZ_OWNERSHIP_MODE=off` | 是 |
+| 完全回退代码 | `git revert <commit>` | 是 |
+
+凭据库是独立文件，回退代码不影响；重新升级后映射仍然有效。
+
+---
+
+## 7. 验证
 
 ```bash
 # 服务器本地
@@ -330,16 +425,31 @@ python tests/test_task_history.py
 
 # 鉴权层离线单测（假 HTTP，校验载体优先级、令牌缓存、401 诊断、身份注入）
 python tests/test_auth.py
+
+# 凭据库：加密往返、防篡改、原子写、查找优先级、未绑定提示、CSV 导入
+python tests/test_credentials.py
+
+# 客户端池：池键隔离、静态/员工分支、A/B 交替 10 次、重启无残留
+python tests/test_pool.py
+
+# 归属校验：userScope 可见性、越权拒绝列出可用项、创建范围收紧
+python tests/test_ownership.py
+
+# 审计日志：一行一调用、字段齐全、失败摘要截断
+python tests/test_audit.py
+
+# 多身份隔离验收：未绑定报错、交替调用不串数据、重启不继承旧客户端
+python tests/test_isolation.py
 ```
 
-五个离线测试不依赖平台，共 64 项断言，本机（Python 3.14 + mcp 1.30.0）已全部通过；
+十个离线测试不依赖平台，共 98 项断言，本机（Python 3.14 + mcp 1.30.0）已全部通过；
 `.github/workflows/ci.yml` 会在 Python 3.12 / 3.13 上跑语法检查、`ruff check .` 与同一组测试。
 冒烟测试需要能连到真实平台，会打印 26 个工具并真实调用 `sz_system_info` / `sz_dashboard` /
 任务 / 存储 / 告警 / 日志；改动 `client.py` 后建议在真机跑一次。
 
 ---
 
-## 7. 排错
+## 8. 排错
 
 | 现象 | 原因 / 处理 |
 | --- | --- |
@@ -356,13 +466,22 @@ python tests/test_auth.py
 | 连不上平台 | 服务器上 `curl -k "$SZ_BASE_URL/version"` 通不通；必要时 `SZ_USE_ENV_PROXY=1` 走代理 |
 | 企业版后台提示 401 | 先看响应体的 `reason`：`no-token` 表示没带令牌；`static-disabled` 表示静态令牌已关；`introspect-inactive` 表示员工令牌过期/无效；`tenant-mismatch` 表示企业 ID 不一致；`introspect-error` 表示服务到身份服务不通。服务日志里同时有一行 `401 ... carrier=... headers=[...]` 诊断（头值已打码） |
 | 后台拉不到工具 | 确认后台能访问到该 IP:端口；确认 `/mcp` 路径正确；Docker 部署注意端口映射 |
+| 工具返回 `reason=credential-not-bound` | 当前员工没有绑定下游账号。按返回里的 `hint` 执行 `credctl add --user '<平台用户>' --sz-user '<深舟账号>'`，无需重启 |
+| `reason=credential-disabled` | 该映射被 `credctl disable` 停用，执行 `credctl enable --user ...` 恢复 |
+| `reason=store-tampered` | 凭据库被改坏或主密钥不匹配。确认 `SZ_CRED_KEY` / `credentials.key` 与写入时一致；必要时重新 `credctl add` |
+| `reason=scope-shared` / `scope-not-mine` | 普通账号试图创建全员可见或授权他人的存储。改由管理员创建，或让代理自动收窄为本人 |
+| 删除存储提示「无权删除」并列出可用项 | 归属校验生效：该存储 `userScope` 未包含当前账号。换用自己名下的存储，或由管理员调整范围 |
+| 创建存储报 `10101 请求参数错误` | 存储名不能以下划线开头（实测 `__probe__` 被拒，正常名字可通过）；其次检查 `storage_type`/`subtype` 拼写 |
+| 创建存储报 `10207 目标端连通性校验失败` | 平台在创建时会真实探测目标端，填不可达地址（如 10.9.9.9）必然失败；先用平台页面确认连通性或改用可达地址 |
 | 会话频繁过期 | 平台默认会话 30 天；服务内置 401 自动重登，无需人工干预 |
 
-## 8. 安全建议
+## 9. 安全建议
 
 - **必须**配置鉴权：`MCP_AUTH_TOKEN`（32 位以上随机串）或 `WB_*` 员工令牌通道，两者都没有时 `/mcp` 对内网裸奔。
 - 员工令牌接入完成后，把 `ALLOW_STATIC_TOKEN=0` 并重启，静态令牌立即失效；回滚只需改回 `1`，不用改代码。
 - `WB_CLIENT_SECRET` 只写部署机 `.env`（600），不要提交到仓库、不要贴进工单或聊天记录。
+- 凭据库目录 `/opt/shenzhou-mcp/data`（700）里的 `credentials.json` 与 `credentials.key` 必须一起备份、
+  一起保管；密钥单独泄漏或丢失都要重新绑定全部员工。`data/` 已在 `.gitignore` 中。
 - 真实平台地址、账号密码、对象存储 AccessKey 只写在部署机的 `.env` 里；仓库中的
   `.env.example` 只有占位值，`.gitignore` 已忽略 `.env` 与 `__pycache__`。发布或共享代码前
   确认没有把 `.env`、截图、日志一并带出。
@@ -374,7 +493,7 @@ python tests/test_auth.py
 
 ---
 
-## 9. 许可与免责
+## 10. 许可与免责
 
 - 本项目以 **MIT License** 发布，版权归 yimu56 所有，许可全文见 [LICENSE](LICENSE)。
 - 本项目为非官方第三方工具，与深信服科技股份有限公司无隶属、合作或背书关系；

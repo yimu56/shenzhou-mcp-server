@@ -141,6 +141,21 @@ chmod +x "$DST_DIR/run.sh"
 chown -R "$RUN_USER:$RUN_USER" "$DST_DIR"
 chmod 600 "$DST_DIR/.env"
 
+# 凭据库目录 + 主密钥：员工身份与下游账号的映射存在这里，必须 700/600
+echo "==> 准备凭据目录"
+mkdir -p "$DST_DIR/data"
+chown "$RUN_USER:$RUN_USER" "$DST_DIR/data"
+chmod 700 "$DST_DIR/data"
+PYRUN="$DST_DIR/.venv/bin/python"
+[[ -x "$PYRUN" ]] || PYRUN="$PY"
+if [[ ! -f "$DST_DIR/data/credentials.key" && -z "${SZ_CRED_KEY:-}" ]]; then
+  ( cd "$DST_DIR" && "$PYRUN" -m app.credctl keygen >/dev/null 2>&1 ) || \
+    echo "    [警告] 主密钥未生成，首次添加凭据时会自动创建"
+fi
+chown -R "$RUN_USER:$RUN_USER" "$DST_DIR/data"
+chmod 700 "$DST_DIR/data"
+find "$DST_DIR/data" -type f -exec chmod 600 {} \; 2>/dev/null || true
+
 echo "==> 安装 systemd 服务"
 cp "$SRC_DIR/deploy/shenzhou-mcp.service" /etc/systemd/system/shenzhou-mcp.service
 sed -i "s|^User=.*|User=$RUN_USER|; s|^Group=.*|Group=$RUN_USER|" /etc/systemd/system/shenzhou-mcp.service
