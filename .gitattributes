@@ -1,0 +1,13 @@
+# 强制 LF：避免 Windows 上编辑后把 CRLF 带进 Linux 脚本
+* text=auto eol=lf
+
+*.sh            text eol=lf
+*.service       text eol=lf
+*.py            text eol=lf
+Dockerfile      text eol=lf
+*.yml           text eol=lf
+*.md            text eol=lf
+
+*.tar.gz        binary
+*.png           binary
+*.ico           binary

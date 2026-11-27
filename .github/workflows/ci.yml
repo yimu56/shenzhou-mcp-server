@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: 安装依赖
+        run: pip install -r requirements.txt
+
+      - name: 语法检查
+        run: python -m py_compile server.py app/client.py tests/*.py
+
+      - name: 静态检查（ruff 核心规则）
+        run: pip install ruff && ruff check .
+
+      - name: 客户端单测
+        run: python tests/test_client.py
+
+      - name: 新增存储单测
+        run: python tests/test_create_storage.py
+
+      - name: 删除存储单测
+        run: python tests/test_delete_storage.py

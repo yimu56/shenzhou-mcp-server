@@ -1,0 +1,329 @@
+# 深舟数据采集平台 MCP Server
+
+把「深信服深舟数据采集平台」（MCP Server 侧实测版本 3.0.5.11）封装成 MCP Server，
+供 **WorkBuddy 企业版后台 → 自定义 MCP 连接器** 接入。部署形态是 Linux 上的一个常驻
+HTTP 服务（streamable-http），企业版后台只需要填一个 URL + 一个 Bearer Token。
+
+平台地址、账号、密码全部通过 `.env` 的 `SZ_BASE_URL` / `SZ_USERNAME` / `SZ_PASSWORD`
+配置，仓库内只保留占位符，不含任何真实环境信息。
+
+---
+
+## 1. 从抓包中还原出的关键机制
+
+| 环节 | 实测结论 |
+| --- | --- |
+| 登录 | `POST /api/v1/users/login`，body `{"username","password"}`，**password 必须先做 RSA 加密** |
+| 加密方式 | 前端 `window.rsaPublicKey`（RSA-4096，公钥由首页 HTML 注入） + **PKCS#1 v1.5** + Base64，密文固定 684 字符 |
+| 公钥获取 | 不是写死在 JS bundle 里，而是 `GET /` 的 HTML 里 `window.rsaPublicKey='...'`；本服务**每次启动动态抓取**，抓不到才用内置兜底值（兼容平台升级换密钥） |
+| 鉴权 | 登录成功后服务端 `Set-Cookie` 下发 `mysession`（gorilla/sessions）+ `ctoken`（JWT），后续接口靠 **Cookie** 鉴权；`Authorization` 头反而无效 |
+| 返回结构 | 统一 `{"code":0,"data":...,"message":"OK"}`；`code!=0` 即业务失败；会话失效返回 HTTP 401 |
+| 分页参数 | `pageNumber` / `pageSize`（不是 page/pageSize） |
+| 存储类型 | `storageType` = `source` / `destination`；`subtype` = `fileStore` / `localDir` / `objectStore`（大小写敏感，写错直接 `10101 请求参数错误`） |
+| 坑 1 | `GET /api/v1/operation-logs` 要求 **pageSize 必须是 10 的整数倍**，否则报参数错误（本服务自动向上取整） |
+| 坑 2 | `GET /api/v1/alarm-manager/alarms` 传 `type=` 会报参数错误（该版本后端不支持类型过滤），本服务只传实测可用参数 |
+| 坑 3 | `GET /api/v1/task-manager/tasks/query-task-history` 需要额外的筛选条件（前端对应页面未在抓包范围内，字段名未确认）；工具已原样透传 `query`，失败时返回平台原始报错 |
+| 新增存储 | `POST /api/v1/storage-manage/storages`，body `{storageId:"",name,remarks,storageType,subtype,userScope,userIds,content}`；前端在创建前会先 `POST /api/v1/storage-manage/storages/connection` 试连 |
+| 敏感字段加密 | CIFS 的 `password`、S3 的 `secretKey` 与登录密码用同一把公钥加密后提交（密文同为 684 字符），平台只存密文 |
+| 坑 4 | `DELETE /api/v1/storage-manage/storages` 的 `storageIds` **必须放 JSON body**，放 query 报 `10102 获取请求参数错误` |
+| 存储 content 结构 | 源端文件存储只支持 CIFS（自动带 `protocolVersion`），NFS 仅目标端；对象存储 `content.type` 固定 `S3`，`agreement` 取 `http`/`https` |
+
+> 说明：抓包覆盖登录页 + 总览页 26 个请求，另有「添加存储」抓包 4 个请求（含试连与创建）；
+> 其余接口是从平台前端 bundle（49 个 chunk，共 1.5 MB）里提取并**逐个对真实平台验证**得到的，共 70 个 REST 路径。
+
+---
+
+## 2. 目录结构
+
+```
+shenzhou-mcp/
+├── server.py              # MCP Server 主体：25 个工具 + Bearer 鉴权 + /healthz
+├── app/client.py          # 深舟 API 客户端：RSA 登录、Cookie 会话、401 自动重登
+├── requirements.txt       # 已锁定实测版本（mcp 精确锁 1.30.0）
+├── .env.example           # 配置模板（只有占位值，复制为 .env 后填写）
+├── .gitignore             # 忽略 .env / __pycache__ 等
+├── ruff.toml              # 静态检查配置（只启用核心规则）
+├── .github/workflows/ci.yml   # CI：语法检查 + ruff + 三个离线单测（3.12 / 3.13）
+├── Dockerfile / docker-compose.yml
+├── deploy/
+│   ├── install.sh         # 一键安装（建用户 + venv + systemd + 生成 token）
+│   ├── uninstall.sh       # 一键卸载（systemd / Docker 都能清，自动备份 .env）
+│   ├── doctor.sh          # 自检：直接打印 URL/Token + 逐项检查配置与连通性
+│   ├── fix-crlf.sh        # 换行符修复（Windows 上编辑过脚本时用）
+│   └── shenzhou-mcp.service
+└── tests/
+    ├── smoke_test.py          # 端到端冒烟测试（MCP 客户端 → 真平台）
+    ├── test_client.py         # 客户端离线单测（假 Session，不联网）
+    ├── test_create_storage.py # 新增存储离线单测（假 client）
+    └── test_delete_storage.py # 删除存储离线单测（假 client）
+```
+
+---
+
+## 3. 部署到 Linux MCP Server
+
+### 方式 A：一键脚本（推荐，systemd 常驻）
+
+```bash
+# 把整个 shenzhou-mcp 目录上传到 Linux，例如 /root/shenzhou-mcp
+# 若从 Windows 上传过并改过脚本，先修一次换行（包内脚本本身已是 LF）：
+#   bash /root/shenzhou-mcp/deploy/fix-crlf.sh
+sudo bash /root/shenzhou-mcp/deploy/install.sh
+# 然后按提示修改 /opt/shenzhou-mcp/.env（至少确认 SZ_BASE_URL / SZ_PASSWORD）
+sudo systemctl restart shenzhou-mcp
+journalctl -u shenzhou-mcp -f        # 看日志
+curl http://127.0.0.1:8765/healthz   # 应返回 {"ok":true,...}
+```
+
+脚本会自动：建 `shenzhou` 系统用户 → 部署到 `/opt/shenzhou-mcp` → 建 venv 装依赖 →
+生成随机 `MCP_AUTH_TOKEN` 写进 `.env` → 生成启动包装器 `run.sh` → 装并启动 `shenzhou-mcp.service`。
+
+- `run.sh` 是启动入口（systemd 的 `ExecStart` 指向它）：有 `.venv` 就用 `.venv/bin/python`，
+  没有就回退系统 `python3`，因此 venv 建不起来时服务依然能跑。
+- venv 创建失败（Debian/Ubuntu 常见的缺 `ensurepip`）时，脚本会自动 `apt/dnf/yum` 装
+  `python3.X-venv` 并重试；仍失败则改用 `pip --break-system-packages` 直接装到系统 Python。
+- 重复执行是安全的：已存在的 `.env`（含 token）不会被覆盖，但会自动修复两类历史问题——
+  CRLF 行尾、以及被拼进值里的行内注释（如 `MCP_PATH=/mcp# 说明`，python-dotenv 会把它整串当值）。
+- **安装结束会直接打印真实 `URL` 和 `Token`**（不再输出 `$(grep ...)` 这类占位），可直接复制到企业版后台。
+
+### 自检（不用手工翻配置）
+
+```bash
+sudo bash /opt/shenzhou-mcp/deploy/doctor.sh
+```
+
+一次性给出：配置文件是否健康（CRLF、行内注释污染、`MCP_PATH` 合法性、token 长度、凭据是否仍是占位值）、
+venv/Python 版本、服务是否 active、`/healthz` 是否通、MCP 端点鉴权是否生效、深舟平台是否可达，
+最后打印可直接复制的 URL 与 Token。会自动识别 `streamable-http` 与 `sse` 两种传输，退出码 0 表示全通过。
+
+### 方式 B：Docker
+
+```bash
+cd shenzhou-mcp
+cp .env.example .env && vi .env        # 改平台地址/密码/token
+docker compose up -d --build
+docker compose logs -f
+```
+
+### 方式 C：手动（已有 Python 3.10+）
+
+```bash
+cd shenzhou-mcp
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env && vi .env
+python server.py
+```
+
+### 放行端口
+
+```bash
+firewall-cmd --add-port=8765/tcp --permanent && firewall-cmd --reload   # CentOS/RHEL
+ufw allow 8765/tcp                                                      # Ubuntu
+```
+
+> 关键前提：**MCP Server 必须能直连 `SZ_BASE_URL` 指向的平台地址**（同一个内网或已放通路由）。
+> 部署后先在服务器上 `curl -k "$SZ_BASE_URL/version"` 验证连通性。
+
+---
+
+## 4. 在 WorkBuddy 企业版后台发布
+
+1. 进入企业版后台 → **连接器 / MCP 管理** → 新增「自定义 MCP（HTTP）」。
+2. 填写：
+
+   | 字段 | 值 |
+   | --- | --- |
+   | 名称 | 深舟数据采集平台 |
+   | 类型 | HTTP / Streamable HTTP |
+   | URL | `http://<MCP Server IP>:8765/mcp` |
+   | 请求头 | `Authorization: Bearer <MCP_AUTH_TOKEN>` |
+
+   > `Authorization` 的 scheme 大小写不敏感；若后台不方便设置该头，也可改用 `X-API-Key: <token>`。
+
+3. 保存后后台会拉取工具列表，正常应看到 **25 个工具**（都以 `sz_` 开头）。
+4. 若后台只支持 SSE，把 `.env` 里 `MCP_TRANSPORT=sse`，URL 改成 `http://<IP>:8765/sse` 后重启。
+
+> 企业版后台若强制要求 HTTPS，可在前面挂一层 Nginx 反代并加证书：
+> `location /mcp { proxy_pass http://127.0.0.1:8765/mcp; proxy_http_version 1.1; proxy_set_header Connection ""; proxy_buffering off; proxy_read_timeout 3600s; }`
+
+### 卸载 / 回滚
+
+```bash
+sudo bash /opt/shenzhou-mcp/deploy/uninstall.sh      # 交互确认，默认先备份 .env
+```
+
+脚本会自动探测实际部署形态（systemd 单元 / Docker 容器 / 裸跑进程）并对应清理：
+
+| 动作 | 说明 |
+| --- | --- |
+| 备份 `.env` | 默认复制到 `/root/shenzhou-mcp.env.bak.<时间戳>`（含平台密码与 MCP token，权限 600；`/root` 不可写时落到 `/var/backups`） |
+| 停服务 | `systemctl stop/disable` + 删除 unit + `daemon-reload`；顺带杀掉残留的 `server.py` 进程 |
+| 清容器 | `docker stop/rm -f`，可选是否删镜像 `shenzhou-mcp:1.0.0` |
+| 删目录 | 删除 `/opt/shenzhou-mcp`（含 venv、代码、配置） |
+| 删用户 | 默认保留 `shenzhou` 账号，加 `--purge-user` 才删 |
+| 防火墙 | 交互式询问是否关闭 8765 端口（firewalld / ufw 自动识别） |
+
+常用参数：
+
+```bash
+sudo bash deploy/uninstall.sh -y                  # 全自动，不询问
+sudo bash deploy/uninstall.sh -y --no-backup      # 不备份直接删（谨慎）
+sudo bash deploy/uninstall.sh -y --keep-config    # 只停服务，保留 /opt/shenzhou-mcp
+sudo bash deploy/uninstall.sh -y --purge-user     # 连系统用户一起删
+```
+
+脚本结尾会自检并打印 systemd 单元 / 目录 / 容器 / 端口 的清理结果。**最后别忘了去企业版后台把「深舟数据采集平台」这个连接器停用或删除**，否则后台会一直报连不上。
+
+---
+
+## 5. 工具清单（25 个）
+
+所有工具返回的都是一个 JSON 对象：`ok=true` 表示成功，`ok=false` 表示失败并一定带 `error`
+（可能还有 `code` / `paramsSent` / `stage`）。模型的系统提示词里也写明了这条约定，避免把
+平台报错当成正常数据继续推断。
+
+| 工具 | 说明 |
+| --- | --- |
+| `sz_system_info` | 版本/构建号/平台名 + 当前登录账号与角色（连通用它自检） |
+| `sz_dashboard` | 总览看板：任务统计 + 存储概览 + Agent 在线 + 告警汇总（一次拿全） |
+| `sz_list_tasks` | 任务列表（分页/关键字/排序/调度状态与结果过滤） |
+| `sz_task_count` | 任务数量统计（运行中/等待/失败/压缩前后容量） |
+| `sz_task_detail` | 按任务 ID 查详情 |
+| `sz_task_history` | 任务执行历史（查询条件原样透传，见坑 3） |
+| `sz_list_strategies` | 备份策略列表 |
+| `sz_list_storages` | 存储列表（source/destination × fileStore/localDir/objectStore） |
+| `sz_storage_overview` | 存储总览（绑定/在线状态计数） |
+| `sz_storage_options` | 已配置存储精简清单 + 本地目录清单（取 ID 用） |
+| `sz_create_storage` | **新增存储**（CIFS/NFS/S3；密码与 secretKey 自动 RSA 加密，支持可选试连 + dry_run） |
+| `sz_delete_storage` | **删除存储**（按 ID 或名称；支持 dry_run 演练、绑定任务保护、force 强删） |
+| `sz_list_agents` | Agent 列表 |
+| `sz_agent_overview` | Agent 在线/离线数量 |
+| `sz_agent_config` | Agent 全局配置（日志上传/保留/配额/自动升级） |
+| `sz_agent_installer` | Agent 安装包版本信息 |
+| `sz_alarm_summary` | 告警汇总（未处理总数 + 三级明细） |
+| `sz_list_alarms` | 告警明细列表（状态/等级/视图过滤） |
+| `sz_alarm_ignore_config` | 忽略规则 + 可忽略对象 + 同源告警 |
+| `sz_alarm_notify_config` | 邮件通知 + SMTP 配置（密码脱敏） |
+| `sz_policies` | 压缩策略 + 标签策略 |
+| `sz_operation_logs` | 操作审计日志（pageSize 自动对齐 10 的倍数） |
+| `sz_list_users` | 账号列表（本地 + AD 导入） |
+| `sz_global_settings` | 全局设置 + 平台名称 |
+| `sz_api_call` | **通用 REST 透传**：GET/POST/PUT/DELETE 任意 `/api/v1/**`，覆盖未封装的读写接口 |
+
+### 写操作怎么用
+
+已封装两个写接口：`sz_create_storage`、`sz_delete_storage`（字段均来自抓包实测），其余写接口
+仍建议走 `sz_api_call`：
+
+```json
+// 启动任务（路径来自前端 bundle，body 字段请先用 GET 任务详情确认）
+{"method":"POST","path":"/api/v1/task-manager/tasks/action/run","body":{"taskIds":["<task-uuid>"]}}
+
+// 标记告警已处理（前端 PUT，body 为 {alarmIds:[...], view:"fold"}）
+{"method":"PUT","path":"/api/v1/alarm-manager/alarms","body":{"alarmIds":["<alarm-uuid>"],"view":"fold"}}
+
+// 测试存储连通性
+{"method":"POST","path":"/api/v1/storage-manage/storages/connection","body":{"storageIds":["<id>"]}}
+```
+
+**新增存储**用 `sz_create_storage`。抓包里 CIFS 的 `password` 与 S3 的 `secretKey` 是前端用
+`window.rsaPublicKey` 加密后提交的（JSEncrypt 默认 PKCS#1 v1.5，4096 位密钥 → 684 字符密文），
+工具内部用同一个公钥做同样加密，**传明文即可**，返回体里也只回显密文长度：
+
+```json
+// 目标端对象存储（对应抓包里的对象存储示例）
+{"storage_type":"destination","subtype":"objectStore","name":"EDS",
+ "address":"10.0.1.10:12001","bucket_name":"shenzhou",
+ "access_key":"<access-key>","secret_key":"<明文>","agreement":"http"}
+
+// 目标端 NFS
+{"storage_type":"destination","subtype":"fileStore","name":"NFS-池","fs_type":"NFS","share_path":"10.0.1.10:/data"}
+
+// 源端 CIFS（自动补 protocolVersion，默认 3.0）
+{"storage_type":"source","subtype":"fileStore","name":"源端CIFS","address":"10.0.1.11",
+ "share_name":"share","user_name":"admin","password":"<明文>"}
+```
+
+**默认不试连**（`test_connection=false`）：平台在「创建前」调用 `/storages/connection` 时只接受
+自己的报文形态，本工具的 payload 未必被接受，一旦被拒就会把可用的存储误判成不可用。
+需要预检时显式传 `test_connection=true`：若平台只报参数校验错误（`10101`/`10102`），工具会跳过
+试连继续创建，并在返回体顶层给出 `connectionWarning`；只有真正的连接失败才会中止。
+`dry_run=true` 只看将要提交的报文（密钥已脱敏）。
+本地目录（localDir）依赖 Agent 的 `deviceID` 与目录清单，需要用 `content` 参数透传平台结构。
+
+**删存储**同样用封装工具，不要手搓 `sz_api_call`（`storageIds` 放 query 会报 `10102 获取请求参数错误`，
+必须放 body）：
+
+```json
+// 1) 先演练，只看命中谁
+{"name":"EDS","dry_run":true}
+
+// 2) 确认后真删（按 ID 最稳）
+{"storage_ids":["<storage-id>"]}
+```
+
+`sz_delete_storage` 的几条保护：同名多命中时返回候选清单而不删；ID 不存在则整体中止；
+已绑定任务的存储（`taskBound=1`）默认拒绝，需显式 `force=true`。
+
+不放心就让 AI 只在只读模式下干活：`.env` 里设 `SZ_READ_ONLY=1`，`sz_api_call` /
+`sz_create_storage` / `sz_delete_storage` 都会被拦下（只允许 GET）。
+
+---
+
+## 6. 验证
+
+```bash
+# 服务器本地
+curl http://127.0.0.1:8765/healthz
+curl -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8765/mcp   # 无 token 应 401
+
+# 端到端（MCP 客户端 → MCP Server → 真平台）
+python tests/smoke_test.py http://127.0.0.1:8765/mcp <MCP_AUTH_TOKEN>
+
+# 客户端离线单测（假 Session，不联网）：RSA 加密、公钥抓取/兜底、登录、401 重登
+python tests/test_client.py
+
+# 删除存储的离线单测（假 client，不连平台、不会删任何东西）
+python tests/test_delete_storage.py
+
+# 新增存储的离线单测（假 client，不连平台、不会创建任何东西）
+python tests/test_create_storage.py
+```
+
+三个离线测试不依赖平台，共 33 项断言，本机（Python 3.14 + mcp 1.30.0）已全部通过；
+`.github/workflows/ci.yml` 会在 Python 3.12 / 3.13 上跑语法检查、`ruff check .` 与同一组测试。
+冒烟测试需要能连到真实平台，会打印 25 个工具并真实调用 `sz_system_info` / `sz_dashboard` /
+任务 / 存储 / 告警 / 日志；改动 `client.py` 后建议在真机跑一次。
+
+---
+
+## 7. 排错
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| `sz_*` 返回 `{"ok":false,"code":10101,"error":"请求参数错误"}` | 平台对参数极敏感：大小写、枚举值、pageSize 倍数都可能触发。看返回里的 `paramsSent` 对照第 1 节 |
+| 登录失败: 用户名不存在或密码错误 | `.env` 里 `SZ_PASSWORD` 是**明文**（加密由服务内部完成），检查账号是否被锁；若还是模板值 `change-me`，说明安装后没改配置 |
+| 启动即报 `未配置平台地址（环境变量 SZ_BASE_URL）` | `.env` 里 `SZ_BASE_URL` 为空或仍是示例值，改成实际地址后重启 |
+| `sz_create_storage` 报 `stage: connection` | 试连接口不接受本工具报文。默认已关闭试连（`test_connection=false`）；若手工开了试连，按返回里的 `hint` 关掉即可 |
+| `The virtual environment was not created successfully because ensurepip is not available` | 缺 `python3.X-venv`。手工执行 `apt install -y python3.14-venv`（按报错提示的版本号）后重跑；新版脚本会自动尝试安装 |
+| `bash: : invalid option nameet: pipefail` / `$'\r': command not found` | 脚本被 Windows 换行污染（CRLF）。执行 `sed -i 's/\r$//' deploy/*.sh` 或 `bash deploy/fix-crlf.sh` 后重试 |
+| 安装结束回显里出现 `$(grep ^MCP_AUTH_TOKEN ...)` 或 `/mcp` 访问 404 | `.env` 的值被行内注释污染（`#` 前无空格）。旧版脚本的回显 bug + 该污染叠加所致；重跑新版 `install.sh` 会自动修复，或手工 `sed -i -E 's|^([A-Za-z_]+=[^#[:space:]]+)[[:space:]]*#.*$|\1|' /opt/shenzhou-mcp/.env` 后 `systemctl restart shenzhou-mcp` |
+| `pip install` 卡住或超时 | 服务器无外网：配内网镜像 `pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple`（或公司源）后重跑安装 |
+| 连不上平台 | 服务器上 `curl -k "$SZ_BASE_URL/version"` 通不通；必要时 `SZ_USE_ENV_PROXY=1` 走代理 |
+| 企业版后台提示 401 | 请求头少了 `Authorization: Bearer <token>`，或 token 与 `.env` 不一致（`MCP_AUTH_TOKEN`） |
+| 后台拉不到工具 | 确认后台能访问到该 IP:端口；确认 `/mcp` 路径正确；Docker 部署注意端口映射 |
+| 会话频繁过期 | 平台默认会话 30 天；服务内置 401 自动重登，无需人工干预 |
+
+## 8. 安全建议
+
+- **必须**设置 `MCP_AUTH_TOKEN`（32 位以上随机串），否则 `/mcp` 对内网裸奔。
+- 真实平台地址、账号密码、对象存储 AccessKey 只写在部署机的 `.env` 里；仓库中的
+  `.env.example` 只有占位值，`.gitignore` 已忽略 `.env` 与 `__pycache__`。发布或共享代码前
+  确认没有把 `.env`、截图、日志一并带出。
+- 平台账号建议不要用超级管理员，可在深舟平台单独建一个只读/运维账号给 MCP 用。
+- `SZ_VERIFY_TLS=false` 只是适配自签证书；若要严格校验，把平台证书导入系统信任库后置 true。
+- 服务本身不落盘任何平台数据，登录凭据只在内存（Cookie 会话），日志里不打印密码。
+- `sz_create_storage` / `sz_delete_storage` 是写操作：建议先 `dry_run=true`，或给 MCP 配一个非管理员账号；不常用就临时 `SZ_READ_ONLY=1` 关掉写能力。
+- `sz_create_storage` 会回显脱敏后的报文，日志与返回值里不会出现明文密码/密钥。
+

@@ -1,0 +1,21 @@
+# 真实配置（含平台密码与 MCP token），只提交模板
+.env
+.env.*
+!.env.example
+
+# Python 运行时产物
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 日志与编辑器/系统文件
+*.log
+.DS_Store
+.idea/
+.vscode/

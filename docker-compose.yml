@@ -1,0 +1,22 @@
+services:
+  shenzhou-mcp:
+    build: .
+    image: shenzhou-mcp:1.0.0
+    container_name: shenzhou-mcp
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8765:8765"
+    # 容器内已用非 root（uid 10001）运行，这里再去掉全部 capability
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # 若深舟平台就在宿主机同网段且容器网络不通，改成 host 网络：
+    # network_mode: host
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8765/healthz',timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

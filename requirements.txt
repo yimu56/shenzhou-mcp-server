@@ -1,0 +1,8 @@
+# 实测通过的组合：Python 3.13 + mcp 1.30.0。
+# mcp 的 FastMCP 接口（streamable_http_app / tool 注册）在小版本间会调整，因此锁定 1.30.0；
+# 其余依赖只限制上下界，便于在 Python 3.12 / 3.13 / 3.14 上取到预编译 wheel。
+mcp==1.30.0
+uvicorn>=0.30,<1
+requests>=2.31,<3
+# cryptography 与平台 RSA-4096 / PKCS#1 v1.5 加密配合使用，实测 42 ~ 50 可用
+cryptography>=42,<51
