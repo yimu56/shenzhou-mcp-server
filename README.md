@@ -22,7 +22,7 @@ HTTP 服务（streamable-http），企业版后台只需要填一个 URL + 一�
 | 存储类型 | `storageType` = `source` / `destination`；`subtype` = `fileStore` / `localDir` / `objectStore`（大小写敏感，写错直接 `10101 请求参数错误`） |
 | 坑 1 | `GET /api/v1/operation-logs` 要求 **pageSize 必须是 10 的整数倍**，否则报参数错误（本服务自动向上取整） |
 | 坑 2 | `GET /api/v1/alarm-manager/alarms` 传 `type=` 会报参数错误（该版本后端不支持类型过滤），本服务只传实测可用参数 |
-| 坑 3 | `GET /api/v1/task-manager/tasks/query-task-history` 需要额外的筛选条件（前端对应页面未在抓包范围内，字段名未确认）；工具已原样透传 `query`，失败时返回平台原始报错 |
+| 坑 3 | `GET /api/v1/task-manager/tasks/query-task-history` 四个条件全部必填：`taskScheduleId` + `taskScheduleResult`（`all`/`failed`）+ `orderBy`（`startTime`）+ `direction`（`ASC`/`DESC`）；缺任意一项报 `10101`，只给前两项报 `20306 数据库异常`。工具已按实测组合给出默认值，只需传 `task_id` |
 | 新增存储 | `POST /api/v1/storage-manage/storages`，body `{storageId:"",name,remarks,storageType,subtype,userScope,userIds,content}`；前端在创建前会先 `POST /api/v1/storage-manage/storages/connection` 试连 |
 | 敏感字段加密 | CIFS 的 `password`、S3 的 `secretKey` 与登录密码用同一把公钥加密后提交（密文同为 684 字符），平台只存密文 |
 | 坑 4 | `DELETE /api/v1/storage-manage/storages` 的 `storageIds` **必须放 JSON body**，放 query 报 `10102 获取请求参数错误` |
@@ -44,7 +44,7 @@ shenzhou-mcp/
 ├── .gitignore             # 忽略 .env / __pycache__ 等
 ├── ruff.toml              # 静态检查配置（只启用核心规则）
 ├── LICENSE                # MIT License（版权署名 yimu56）
-├── .github/workflows/ci.yml   # CI：语法检查 + ruff + 三个离线单测（3.12 / 3.13）
+├── .github/workflows/ci.yml   # CI：语法检查 + ruff + 四个离线单测（3.12 / 3.13）
 ├── Dockerfile / docker-compose.yml
 ├── deploy/
 │   ├── install.sh         # 一键安装（建用户 + venv + systemd + 生成 token）
@@ -56,7 +56,8 @@ shenzhou-mcp/
     ├── smoke_test.py          # 端到端冒烟测试（MCP 客户端 → 真平台）
     ├── test_client.py         # 客户端离线单测（假 Session，不联网）
     ├── test_create_storage.py # 新增存储离线单测（假 client）
-    └── test_delete_storage.py # 删除存储离线单测（假 client）
+    ├── test_delete_storage.py # 删除存储离线单测（假 client）
+    └── test_task_history.py   # 任务历史参数组合离线单测（假 client）
 ```
 
 ---
@@ -191,7 +192,7 @@ sudo bash deploy/uninstall.sh -y --purge-user     # 连系统用户一起删
 | `sz_list_tasks` | 任务列表（分页/关键字/排序/调度状态与结果过滤） |
 | `sz_task_count` | 任务数量统计（运行中/等待/失败/压缩前后容量） |
 | `sz_task_detail` | 按任务 ID 查详情 |
-| `sz_task_history` | 任务执行历史（查询条件原样透传，见坑 3） |
+| `sz_task_history` | 任务执行历史（按任务 ID 查，支持只看失败；参数组合见坑 3） |
 | `sz_list_strategies` | 备份策略列表 |
 | `sz_list_storages` | 存储列表（source/destination × fileStore/localDir/objectStore） |
 | `sz_storage_overview` | 存储总览（绑定/在线状态计数） |
@@ -290,9 +291,12 @@ python tests/test_delete_storage.py
 
 # 新增存储的离线单测（假 client，不连平台、不会创建任何东西）
 python tests/test_create_storage.py
+
+# 任务历史的离线单测（假 client，锁定实测可用的参数组合）
+python tests/test_task_history.py
 ```
 
-三个离线测试不依赖平台，共 33 项断言，本机（Python 3.14 + mcp 1.30.0）已全部通过；
+四个离线测试不依赖平台，共 40 项断言，本机（Python 3.14 + mcp 1.30.0）已全部通过；
 `.github/workflows/ci.yml` 会在 Python 3.12 / 3.13 上跑语法检查、`ruff check .` 与同一组测试。
 冒烟测试需要能连到真实平台，会打印 25 个工具并真实调用 `sz_system_info` / `sz_dashboard` /
 任务 / 存储 / 告警 / 日志；改动 `client.py` 后建议在真机跑一次。
@@ -308,6 +312,8 @@ python tests/test_create_storage.py
 | 启动即报 `未配置平台地址（环境变量 SZ_BASE_URL）` | `.env` 里 `SZ_BASE_URL` 为空或仍是示例值，改成实际地址后重启 |
 | `sz_create_storage` 报 `stage: connection` | 试连接口不接受本工具报文。默认已关闭试连（`test_connection=false`）；若手工开了试连，按返回里的 `hint` 关掉即可 |
 | `The virtual environment was not created successfully because ensurepip is not available` | 缺 `python3.X-venv`。手工执行 `apt install -y python3.14-venv`（按报错提示的版本号）后重跑；新版脚本会自动尝试安装 |
+| 安装时 apt 报 `E: dpkg was interrupted, you must manually run 'dpkg --configure -a'` | 上一次包管理操作未完成，`python3-venv` 装不上、venv 也建不起来。新版 `install.sh` 会自动修 `dpkg` 中断状态后重试；旧版需手工 `sudo dpkg --configure -a` 再重跑 |
+| `sz_list_storages` 返回空列表，但平台页面上有存储 | 该工具默认只查「源端 + 文件存储」一种组合；平台按 `storageType`+`subtype` 严格过滤，目标端对象存储需传 `storage_type=destination`、`subtype=objectStore`，或用 `sz_storage_overview` 看总数 |
 | `bash: : invalid option nameet: pipefail` / `$'\r': command not found` | 脚本被 Windows 换行污染（CRLF）。执行 `sed -i 's/\r$//' deploy/*.sh` 或 `bash deploy/fix-crlf.sh` 后重试 |
 | 安装结束回显里出现 `$(grep ^MCP_AUTH_TOKEN ...)` 或 `/mcp` 访问 404 | `.env` 的值被行内注释污染（`#` 前无空格）。旧版脚本的回显 bug + 该污染叠加所致；重跑新版 `install.sh` 会自动修复，或手工 `sed -i -E 's|^([A-Za-z_]+=[^#[:space:]]+)[[:space:]]*#.*$|\1|' /opt/shenzhou-mcp/.env` 后 `systemctl restart shenzhou-mcp` |
 | `pip install` 卡住或超时 | 服务器无外网：配内网镜像 `pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple`（或公司源）后重跑安装 |

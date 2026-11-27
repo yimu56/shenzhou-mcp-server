@@ -194,14 +194,45 @@ def sz_task_detail(task_id: str) -> Dict[str, Any]:
 
 @mcp.tool()
 @_guard
-def sz_task_history(query: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """查询任务执行历史记录。
+def sz_task_history(
+    task_id: str = "",
+    result: str = "all",
+    order_by: str = "startTime",
+    direction: str = "DESC",
+    page_number: int = 1,
+    page_size: int = 20,
+    query: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """查询指定任务的执行历史记录。
 
-    该接口的查询条件随平台版本差异较大，且后端对未知参数零容忍（多传即报
-    “请求参数错误”），因此这里把查询条件原样透传：默认只带分页参数，
-    需要更多筛选时通过 query 传入（例如 {"taskId": "...", "startTime": "..."}）。
+    实测（3.0.5.11）：该接口四个条件全部必填，缺任意一个都报 `10101 请求参数错误`；
+    只给 taskScheduleId + taskScheduleResult 时后端会抛 `20306 数据库异常`。
+    前端实际报文组合为：
+
+        taskScheduleId=<任务ID>  taskScheduleResult=all|failed
+        orderBy=startTime        direction=ASC|DESC
+
+    参数：
+        task_id: 任务（计划）ID，必填，可用 sz_list_tasks 获取
+        result: all（全部执行记录）或 failed（只看失败记录）
+        order_by: 排序字段，默认 startTime
+        direction: 排序方向，ASC / DESC，默认 DESC
+        page_number / page_size: 分页
+        query: 额外原始参数，按需透传，会覆盖同名项
     """
-    params: Dict[str, Any] = {"pageNumber": 1, "pageSize": 20}
+    if not task_id:
+        return {
+            "ok": False,
+            "error": "task_id 必填：平台要求 taskScheduleId，可先用 sz_list_tasks 取任务 ID",
+        }
+    params: Dict[str, Any] = {
+        "pageNumber": page_number,
+        "pageSize": page_size,
+        "taskScheduleId": task_id,
+        "taskScheduleResult": result or "all",
+        "orderBy": order_by or "startTime",
+        "direction": direction or "DESC",
+    }
     params.update(query or {})
     resp = client.request(
         "GET", "/api/v1/task-manager/tasks/query-task-history", params=params, raise_on_error=False
@@ -229,6 +260,9 @@ def sz_list_storages(
     keyword: str = "",
 ) -> Dict[str, Any]:
     """查询源端/目标端存储列表。
+
+    平台按 storageType + subtype 严格过滤，默认值只是「源端文件存储」这一种组合：
+    目标端、对象存储、本地目录必须显式传参，否则会查成空列表（不等于平台没有存储）。
 
     参数：
         storage_type: source（源端）或 destination（目标端）

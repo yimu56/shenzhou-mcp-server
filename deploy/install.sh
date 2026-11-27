@@ -33,6 +33,7 @@ if [[ "$(cd "$SRC_DIR" && pwd -P)" == "$(cd "$DST_DIR" && pwd -P)" ]]; then
   echo "    已在目标目录内，跳过复制"
 else
   cp -r "$SRC_DIR/app" "$SRC_DIR/deploy" "$SRC_DIR/server.py" "$SRC_DIR/requirements.txt" "$SRC_DIR/README.md" "$DST_DIR/"
+  if [[ -f "$SRC_DIR/LICENSE" ]]; then cp "$SRC_DIR/LICENSE" "$DST_DIR/"; fi
 fi
 chmod +x "$DST_DIR"/deploy/*.sh
 
@@ -86,21 +87,27 @@ fi
 
 echo "==> 建立 venv 并安装依赖"
 VENV_OK=0
-if "$PY" -m venv "$DST_DIR/.venv" 2>/dev/null; then
+if "$PY" -m venv "$DST_DIR/.venv" >/dev/null 2>&1; then
   VENV_OK=1
 else
   # Debian/Ubuntu 常见问题：有 venv 模块但缺 ensurepip（没装 python3.X-venv）
   echo "    venv 创建失败（通常缺 ensurepip），尝试自动安装 python${PYVER}-venv"
   if command -v apt-get >/dev/null 2>&1; then
     apt-get update -qq >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "python${PYVER}-venv" "python${PYVER}-dev" >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "python${PYVER}-venv" "python${PYVER}-dev" "python3-venv" "python3-pip" >/dev/null 2>&1 || true
+    # apt 被上次未完成的 dpkg 操作卡住时会直接拒装，这里先修一次再重试
+    if ! "$PY" -c 'import ensurepip' >/dev/null 2>&1; then
+      echo "    仍缺 ensurepip，尝试修复 dpkg 中断状态后重试"
+      DEBIAN_FRONTEND=noninteractive dpkg --configure -a >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y "python${PYVER}-venv" "python3-venv" "python3-pip" >/dev/null 2>&1 || true
+    fi
   elif command -v dnf >/dev/null 2>&1; then
     dnf install -y python3 python3-pip >/dev/null 2>&1 || true
   elif command -v yum >/dev/null 2>&1; then
     yum install -y python3 python3-pip >/dev/null 2>&1 || true
   fi
   rm -rf "$DST_DIR/.venv"
-  "$PY" -m venv "$DST_DIR/.venv" 2>/dev/null && VENV_OK=1 || true
+  "$PY" -m venv "$DST_DIR/.venv" >/dev/null 2>&1 && VENV_OK=1 || true
 fi
 
 if [[ $VENV_OK -eq 1 ]]; then
@@ -108,6 +115,12 @@ if [[ $VENV_OK -eq 1 ]]; then
   "$DST_DIR/.venv/bin/pip" install -r "$DST_DIR/requirements.txt"
 else
   echo "    [警告] 仍无法创建 venv，改为直接用系统 Python 安装依赖"
+  if ! "$PY" -m pip --version >/dev/null 2>&1; then
+    echo "    [错误] 系统 Python 也没有可用的 pip，依赖无法安装。" >&2
+    echo "           请先安装 python3-venv / python3-pip（Debian/Ubuntu：apt install -y python3-venv python3-pip），" >&2
+    echo "           或修复被中断的包管理器（dpkg --configure -a）后重跑本脚本。" >&2
+    exit 1
+  fi
   "$PY" -m pip install --upgrade pip >/dev/null 2>&1 || true
   if ! "$PY" -m pip install -r "$DST_DIR/requirements.txt" --break-system-packages 2>/dev/null; then
     "$PY" -m pip install -r "$DST_DIR/requirements.txt"
