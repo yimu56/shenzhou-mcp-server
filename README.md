@@ -43,6 +43,7 @@ shenzhou-mcp/
 ├── .env.example           # 配置模板（只有占位值，复制为 .env 后填写）
 ├── .gitignore             # 忽略 .env / __pycache__ 等
 ├── ruff.toml              # 静态检查配置（只启用核心规则）
+├── LICENSE                # MIT License（版权署名 yimu56）
 ├── .github/workflows/ci.yml   # CI：语法检查 + ruff + 三个离线单测（3.12 / 3.13）
 ├── Dockerfile / docker-compose.yml
 ├── deploy/
@@ -327,3 +328,14 @@ python tests/test_create_storage.py
 - `sz_create_storage` / `sz_delete_storage` 是写操作：建议先 `dry_run=true`，或给 MCP 配一个非管理员账号；不常用就临时 `SZ_READ_ONLY=1` 关掉写能力。
 - `sz_create_storage` 会回显脱敏后的报文，日志与返回值里不会出现明文密码/密钥。
 
+---
+
+## 9. 许可与免责
+
+- 本项目以 **MIT License** 发布，版权归 yimu56 所有，许可全文见 [LICENSE](LICENSE)。
+- 本项目为非官方第三方工具，与深信服科技股份有限公司无隶属、合作或背书关系；
+  「深信服」「深舟」等名称与商标归各自权利人所有。
+- 平台接口由前端 bundle 与抓包结果还原，仅建议用于自有或已获授权的环境；
+  平台升级可能导致接口失效、参数校验收紧或账号被锁，使用方需自行评估并承担相应风险。
+- 写操作（`sz_create_storage` / `sz_delete_storage` / `sz_api_call`）作用于真实平台，
+  建议先 `dry_run=true` 演练或临时 `SZ_READ_ONLY=1` 收紧权限。
