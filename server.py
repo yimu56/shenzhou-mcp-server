@@ -13,8 +13,6 @@ MCP 端点：http://<host>:8765/mcp      （请求头 Authorization: Bearer <MCP
 from __future__ import annotations
 
 import functools
-import hmac
-import json
 import logging
 import os
 import re
@@ -25,9 +23,11 @@ from mcp.server.fastmcp import FastMCP
 
 try:  # 兼容直接运行与包内导入
     from .client import ShenZhouClient, ShenZhouError
+    from .auth import AuthConfig, AuthMiddleware, current_identity, install_access_log_redaction
 except ImportError:  # pragma: no cover - 支持 python server.py 直接运行
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "app"))
     from client import ShenZhouClient, ShenZhouError  # type: ignore
+    from auth import AuthConfig, AuthMiddleware, current_identity, install_access_log_redaction  # type: ignore
 
 # 支持 .env 文件（与 systemd EnvironmentFile 二选一即可）
 try:
@@ -46,7 +46,6 @@ log = logging.getLogger("shenzhou.mcp")
 HOST = os.getenv("MCP_HOST", "0.0.0.0")
 PORT = int(os.getenv("MCP_PORT", "8765"))
 MCP_PATH = os.getenv("MCP_PATH", "/mcp")
-AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
 READ_ONLY = os.getenv("SZ_READ_ONLY", "").strip().lower() in {"1", "true", "yes", "on"}
 
 mcp = FastMCP(
@@ -136,6 +135,24 @@ def sz_system_info() -> Dict[str, Any]:
         },
         baseUrl=client.base_url,
     )
+
+
+@mcp.tool()
+@_guard
+def sz_whoami() -> Dict[str, Any]:
+    """查看当前调用者在 MCP 侧的身份（鉴权模式、令牌载体、绑定标识）。
+
+    联调与排障入口：用于确认本次请求是用静态令牌还是员工 access_token 进来的，
+    以及解析出的 alias_id / username / email / sub。不查询深舟平台。
+    """
+    identity = current_identity()
+    if identity is None:
+        return {
+            "ok": False,
+            "authenticated": False,
+            "error": "当前请求没有解析到身份（服务未开启鉴权，或 MCP 请求上下文不可用）",
+        }
+    return _ok({**identity.to_public(), "authenticated": True})
 
 
 @mcp.tool()
@@ -967,63 +984,6 @@ def sz_api_call(
 
 
 # ====================================================================== HTTP 服务
-class BearerAuthMiddleware:
-    """极简 ASGI 鉴权中间件：校验 Authorization: Bearer <token>，放行 /healthz。"""
-
-    def __init__(self, app, token: str):
-        self.app = app
-        self.token = token
-        self.token_bytes = token.encode()
-
-    def _authorized(self, headers: Dict[bytes, bytes]) -> bool:
-        """scheme 大小写不敏感，凭据用恒定时间比较；同时支持 X-API-Key。"""
-        cred = b""
-        auth = headers.get(b"authorization", b"")
-        if auth:
-            scheme, _, value = auth.partition(b" ")
-            if scheme.strip().lower() == b"bearer":
-                cred = value.strip()
-        if not cred:
-            cred = headers.get(b"x-api-key", b"").strip()
-        return bool(cred) and hmac.compare_digest(cred, self.token_bytes)
-
-    async def __call__(self, scope, receive, send):
-        if scope.get("type") != "http":
-            return await self.app(scope, receive, send)
-
-        path = scope.get("path", "")
-        if path.rstrip("/") in ("/healthz", "/health"):
-            body = json.dumps({"ok": True, "service": "shenzhou-mcp"}).encode()
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 200,
-                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
-                }
-            )
-            await send({"type": "http.response.body", "body": body})
-            return
-
-        if self.token:
-            headers = {k.lower(): v for k, v in scope.get("headers") or []}
-            if not self._authorized(headers):
-                body = json.dumps({"error": "unauthorized"}).encode()
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 401,
-                        "headers": [
-                            (b"content-type", b"application/json"),
-                            (b"content-length", str(len(body)).encode()),
-                            (b"www-authenticate", b'Bearer realm="shenzhou-mcp"'),
-                        ],
-                    }
-                )
-                await send({"type": "http.response.body", "body": body})
-                return
-        await self.app(scope, receive, send)
-
-
 def build_http_app():
     """按 MCP_TRANSPORT 选择传输方式，默认 streamable-http（推荐）。"""
     transport = os.getenv("MCP_TRANSPORT", "streamable-http").strip().lower()
@@ -1032,11 +992,24 @@ def build_http_app():
         app = mcp.sse_app()
     else:
         app = mcp.streamable_http_app()
-    if AUTH_TOKEN:
-        log.info("MCP 鉴权已开启（Bearer token）")
-        app = BearerAuthMiddleware(app, AUTH_TOKEN)
+
+    install_access_log_redaction()
+    config = AuthConfig.from_env()
+    if config.enabled:
+        app = AuthMiddleware(app, config)
+        log.info(
+            "MCP 鉴权已开启（模式=%s，静态令牌=%s，员工令牌=%s）",
+            config.mode,
+            "开" if (config.static_token and config.allow_static) else "关",
+            "开" if config.employee_enabled else "关",
+        )
+        if config.static_token and not config.allow_static:
+            log.warning(
+                "ALLOW_STATIC_TOKEN=0：静态令牌已停用，只能用员工 access_token 访问；"
+                "旧连接器会立即 401，请确认新连接器已验证通过"
+            )
     else:
-        log.warning("MCP_AUTH_TOKEN 为空 —— MCP 端点无鉴权，请仅在可信内网暴露")
+        log.warning("未配置任何鉴权（MCP_AUTH_TOKEN / WB_* 均为空）—— MCP 端点无鉴权，请仅在可信内网暴露")
     return app
 
 

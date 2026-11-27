@@ -38,3 +38,6 @@ jobs:
 
       - name: 任务历史单测
         run: python tests/test_task_history.py
+
+      - name: 鉴权层单测
+        run: python tests/test_auth.py

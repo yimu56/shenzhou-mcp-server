@@ -37,14 +37,15 @@ HTTP 服务（streamable-http），企业版后台只需要填一个 URL + 一�
 
 ```
 shenzhou-mcp/
-├── server.py              # MCP Server 主体：25 个工具 + Bearer 鉴权 + /healthz
+├── server.py              # MCP Server 主体：26 个工具 + 鉴权装配 + /healthz
 ├── app/client.py          # 深舟 API 客户端：RSA 登录、Cookie 会话、401 自动重登
+├── app/auth.py            # 鉴权层：令牌载体识别、静态/员工令牌、身份缓存、401 诊断
 ├── requirements.txt       # 已锁定实测版本（mcp 精确锁 1.30.0）
 ├── .env.example           # 配置模板（只有占位值，复制为 .env 后填写）
 ├── .gitignore             # 忽略 .env / __pycache__ 等
 ├── ruff.toml              # 静态检查配置（只启用核心规则）
 ├── LICENSE                # MIT License（版权署名 yimu56）
-├── .github/workflows/ci.yml   # CI：语法检查 + ruff + 四个离线单测（3.12 / 3.13）
+├── .github/workflows/ci.yml   # CI：语法检查 + ruff + 五个离线单测（3.12 / 3.13）
 ├── Dockerfile / docker-compose.yml
 ├── deploy/
 │   ├── install.sh         # 一键安装（建用户 + venv + systemd + 生成 token）
@@ -57,7 +58,8 @@ shenzhou-mcp/
     ├── test_client.py         # 客户端离线单测（假 Session，不联网）
     ├── test_create_storage.py # 新增存储离线单测（假 client）
     ├── test_delete_storage.py # 删除存储离线单测（假 client）
-    └── test_task_history.py   # 任务历史参数组合离线单测（假 client）
+    ├── test_task_history.py   # 任务历史参数组合离线单测（假 client）
+    └── test_auth.py           # 鉴权层离线单测（假 HTTP，不联网）
 ```
 
 ---
@@ -143,11 +145,41 @@ ufw allow 8765/tcp                                                      # Ubuntu
 
    > `Authorization` 的 scheme 大小写不敏感；若后台不方便设置该头，也可改用 `X-API-Key: <token>`。
 
-3. 保存后后台会拉取工具列表，正常应看到 **25 个工具**（都以 `sz_` 开头）。
+3. 保存后后台会拉取工具列表，正常应看到 **26 个工具**（都以 `sz_` 开头）。
 4. 若后台只支持 SSE，把 `.env` 里 `MCP_TRANSPORT=sse`，URL 改成 `http://<IP>:8765/sse` 后重启。
 
 > 企业版后台若强制要求 HTTPS，可在前面挂一层 Nginx 反代并加证书：
 > `location /mcp { proxy_pass http://127.0.0.1:8765/mcp; proxy_http_version 1.1; proxy_set_header Connection ""; proxy_buffering off; proxy_read_timeout 3600s; }`
+
+### 鉴权方式
+
+服务同时支持两条通道，按顺序判定，任一条通过即放行：
+
+| 顺序 | 通道 | 载体 | 用途 | 开关 |
+| --- | --- | --- | --- | --- |
+| 1 | 静态令牌 | `Authorization: Bearer <MCP_AUTH_TOKEN>`、裸 `Authorization`、`X-API-Key`、`X-MCP-Token`、`?token=` | 运维、冒烟、灰度期旧连接器 | `ALLOW_STATIC_TOKEN=1`，切换完成后置 `0` |
+| 2 | 员工 access_token | `X-Oneid-Access-Token`（WorkBuddy 自建应用免授权实测头）、`X-Access-Token`、`X-Auth-Token`、`Authorization: Bearer <员工令牌>` | 员工按自身身份访问 | 填齐 `WB_ACCOUNT_ID` / `WB_CLIENT_ID` / `WB_CLIENT_SECRET` 即开启 |
+| 3 | 都没配置 | — | 保持原行为（无鉴权） | 启动时打 WARNING |
+
+- `Basic` / `Digest` / `Negotiate` 等 scheme 一律拒绝，不会被当成令牌。
+- 员工令牌校验：`POST {WB_OAUTH_BASE}/authz/oidc/v2/{WB_ACCOUNT_ID}/introspect`，要求 `active=true` 且 `tid` 等于 `WB_TENANT_ID`（默认取 `WB_ACCOUNT_ID`）；随后 `GET .../userinfo` 取 `alias_id` / `username` / `email` / `sub`。
+- 校验结果按 `sha256(token)` 缓存（默认 300s、容量 1024）；失败结果缓存 30s，避免错误令牌反复打身份服务。
+- 身份**逐请求**解析，不写入 MCP 会话；调用 `sz_whoami` 可随时确认当前身份。
+- 静态令牌在灰度期仍映射到 `.env` 里的下游账号（当前为 admin），员工令牌的下游凭据映射在后续阶段接入。
+
+401 会自证原因：
+
+```json
+{"error":"unauthorized","reason":"introspect-inactive","carrier":"oneid","mode":"static+employee","hint":"令牌未通过 introspect（inactive 或用户不存在）"}
+```
+
+同时日志打一行诊断（头值已打码）：
+
+```text
+401 POST /mcp carrier=oneid mode=static+employee reason=introspect-inactive ua='WorkBuddy/1.0' headers=[accept=***(len=96), x-oneid-access-token=***(len=64)]
+```
+
+常见 `reason`：`no-token`（没带令牌）、`static-disabled`（静态令牌已关）、`introspect-inactive`（令牌过期或无效）、`tenant-mismatch`（企业 ID 不一致）、`introspect-error`（服务到 `oauth2.account.tencent.com` 不通）。
 
 ### 卸载 / 回滚
 
@@ -179,7 +211,7 @@ sudo bash deploy/uninstall.sh -y --purge-user     # 连系统用户一起删
 
 ---
 
-## 5. 工具清单（25 个）
+## 5. 工具清单（26 个）
 
 所有工具返回的都是一个 JSON 对象：`ok=true` 表示成功，`ok=false` 表示失败并一定带 `error`
 （可能还有 `code` / `paramsSent` / `stage`）。模型的系统提示词里也写明了这条约定，避免把
@@ -188,6 +220,7 @@ sudo bash deploy/uninstall.sh -y --purge-user     # 连系统用户一起删
 | 工具 | 说明 |
 | --- | --- |
 | `sz_system_info` | 版本/构建号/平台名 + 当前登录账号与角色（连通用它自检） |
+| `sz_whoami` | 当前 MCP 调用者身份：鉴权模式、令牌载体、alias_id/username/email/sub（联调排障） |
 | `sz_dashboard` | 总览看板：任务统计 + 存储概览 + Agent 在线 + 告警汇总（一次拿全） |
 | `sz_list_tasks` | 任务列表（分页/关键字/排序/调度状态与结果过滤） |
 | `sz_task_count` | 任务数量统计（运行中/等待/失败/压缩前后容量） |
@@ -294,11 +327,14 @@ python tests/test_create_storage.py
 
 # 任务历史的离线单测（假 client，锁定实测可用的参数组合）
 python tests/test_task_history.py
+
+# 鉴权层离线单测（假 HTTP，校验载体优先级、令牌缓存、401 诊断、身份注入）
+python tests/test_auth.py
 ```
 
-四个离线测试不依赖平台，共 40 项断言，本机（Python 3.14 + mcp 1.30.0）已全部通过；
+五个离线测试不依赖平台，共 64 项断言，本机（Python 3.14 + mcp 1.30.0）已全部通过；
 `.github/workflows/ci.yml` 会在 Python 3.12 / 3.13 上跑语法检查、`ruff check .` 与同一组测试。
-冒烟测试需要能连到真实平台，会打印 25 个工具并真实调用 `sz_system_info` / `sz_dashboard` /
+冒烟测试需要能连到真实平台，会打印 26 个工具并真实调用 `sz_system_info` / `sz_dashboard` /
 任务 / 存储 / 告警 / 日志；改动 `client.py` 后建议在真机跑一次。
 
 ---
@@ -318,13 +354,15 @@ python tests/test_task_history.py
 | 安装结束回显里出现 `$(grep ^MCP_AUTH_TOKEN ...)` 或 `/mcp` 访问 404 | `.env` 的值被行内注释污染（`#` 前无空格）。旧版脚本的回显 bug + 该污染叠加所致；重跑新版 `install.sh` 会自动修复，或手工 `sed -i -E 's|^([A-Za-z_]+=[^#[:space:]]+)[[:space:]]*#.*$|\1|' /opt/shenzhou-mcp/.env` 后 `systemctl restart shenzhou-mcp` |
 | `pip install` 卡住或超时 | 服务器无外网：配内网镜像 `pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple`（或公司源）后重跑安装 |
 | 连不上平台 | 服务器上 `curl -k "$SZ_BASE_URL/version"` 通不通；必要时 `SZ_USE_ENV_PROXY=1` 走代理 |
-| 企业版后台提示 401 | 请求头少了 `Authorization: Bearer <token>`，或 token 与 `.env` 不一致（`MCP_AUTH_TOKEN`） |
+| 企业版后台提示 401 | 先看响应体的 `reason`：`no-token` 表示没带令牌；`static-disabled` 表示静态令牌已关；`introspect-inactive` 表示员工令牌过期/无效；`tenant-mismatch` 表示企业 ID 不一致；`introspect-error` 表示服务到身份服务不通。服务日志里同时有一行 `401 ... carrier=... headers=[...]` 诊断（头值已打码） |
 | 后台拉不到工具 | 确认后台能访问到该 IP:端口；确认 `/mcp` 路径正确；Docker 部署注意端口映射 |
 | 会话频繁过期 | 平台默认会话 30 天；服务内置 401 自动重登，无需人工干预 |
 
 ## 8. 安全建议
 
-- **必须**设置 `MCP_AUTH_TOKEN`（32 位以上随机串），否则 `/mcp` 对内网裸奔。
+- **必须**配置鉴权：`MCP_AUTH_TOKEN`（32 位以上随机串）或 `WB_*` 员工令牌通道，两者都没有时 `/mcp` 对内网裸奔。
+- 员工令牌接入完成后，把 `ALLOW_STATIC_TOKEN=0` 并重启，静态令牌立即失效；回滚只需改回 `1`，不用改代码。
+- `WB_CLIENT_SECRET` 只写部署机 `.env`（600），不要提交到仓库、不要贴进工单或聊天记录。
 - 真实平台地址、账号密码、对象存储 AccessKey 只写在部署机的 `.env` 里；仓库中的
   `.env.example` 只有占位值，`.gitignore` 已忽略 `.env` 与 `__pycache__`。发布或共享代码前
   确认没有把 `.env`、截图、日志一并带出。
